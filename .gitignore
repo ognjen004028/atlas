@@ -1,0 +1,7 @@
+/target
+# Local config: real repo paths, remote names, org URLs. Never committed.
+atlas.toml
+*.db
+*.db-wal
+*.db-shm
+/tests/local/

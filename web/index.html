@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Atlas</title>
+<link rel="stylesheet" href="/assets/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">Atlas <span>where a feature lives</span></div>
+  <nav>
+    <button data-tab="search" class="on">Search</button>
+    <button data-tab="matrix">Matrix</button>
+    <button data-tab="compare">Compare</button>
+  </nav>
+  <div class="tools">
+    <select id="repo" title="Repository"></select>
+    <button id="btn-index" title="git fetch --all, then index moved branches">Fetch &amp; index</button>
+    <button id="btn-enrich" title="Have Claude describe changes so search finds them by meaning">Describe</button>
+  </div>
+</header>
+<div id="job" hidden></div>
+
+<main>
+  <section id="tab-search">
+    <input id="q" type="search" placeholder="What does it do? e.g. watermark on pdf, export to excel, 123456, PR 4021" autofocus>
+    <div id="results"></div>
+  </section>
+
+  <section id="tab-matrix" hidden>
+    <div class="row">
+      <input id="mq" type="search" placeholder="Filter changes">
+      <label><input id="missing" type="checkbox"> only where something is missing</label>
+    </div>
+    <div class="legend"><span class="st direct">✓</span> on branch <span class="st cp">✓cp</span> copied <span class="st partial">◐</span> partly <span class="st missing">✗</span> missing</div>
+    <div id="matrix" class="scroll"></div>
+  </section>
+
+  <section id="tab-compare" hidden>
+    <div class="row">
+      <select id="src"></select><span class="arrow">→</span><select id="dst"></select>
+      <button id="btn-compare">Compare</button>
+      <button id="btn-copy" hidden>Copy cherry-picks</button>
+    </div>
+    <p class="hint">First-parent commits of the left branch that the right branch does not have, oldest first. A commit counts as there when the right branch has one with the same patch-id or subject.</p>
+    <div id="compare"></div>
+  </section>
+</main>
+
+<aside id="detail" hidden>
+  <button id="close" title="Close">×</button>
+  <div id="detail-body"></div>
+</aside>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

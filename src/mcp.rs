@@ -1,0 +1,135 @@
+//! Minimal MCP server over stdio (newline-delimited JSON-RPC 2.0). Few tools, no runtime.
+
+use crate::config::Config;
+use crate::{db, index, query};
+use anyhow::{Context, Result};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+fn tools() -> Value {
+    json!([
+        {
+            "name": "find_feature",
+            "description": "Search the company's git history for a feature or fix by meaning (title, Claude-written summary, bilingual keywords, file paths). Returns change cards with which tracked branches have it. Use before implementing something that may already exist in another project or release line.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "What the feature does, in plain words (English or Serbian)." },
+                "repo": { "type": "string", "description": "Optional repo name from list_repos." },
+                "limit": { "type": "integer", "default": 10 }
+            }, "required": ["query"] }
+        },
+        {
+            "name": "where_is",
+            "description": "Which tracked branches have a change: give a work item id, PR number, commit sha prefix, or text. Status per branch is direct, cp (copied by cherry-pick or replay), partial or missing.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string" },
+                "repo": { "type": "string" }
+            }, "required": ["query"] }
+        },
+        {
+            "name": "compare_branches",
+            "description": "First-parent commits of source that are missing on destination, oldest first, with the git cherry-pick command for each (-m 1 for merges). A commit counts as present when destination has one with the same patch-id or subject.",
+            "inputSchema": { "type": "object", "properties": {
+                "repo": { "type": "string" },
+                "source": { "type": "string", "description": "Tracked branch, e.g. origin/release/release-5" },
+                "destination": { "type": "string" }
+            }, "required": ["repo", "source", "destination"] }
+        },
+        {
+            "name": "list_repos",
+            "description": "Configured repos with their tracked branches and index size.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "reindex",
+            "description": "Re-index tracked branches that moved. With fetch: true, runs git fetch --all first.",
+            "inputSchema": { "type": "object", "properties": { "fetch": { "type": "boolean", "default": false } } }
+        }
+    ])
+}
+
+pub fn run(cfg: Config, conn: Connection) -> Result<()> {
+    let cfg = Arc::new(cfg);
+    // Catch up on moved branches in the background so initialize answers at once.
+    {
+        let cfg = cfg.clone();
+        std::thread::spawn(move || {
+            if let Ok(mut c) = db::open(&cfg.db) {
+                for repo in &cfg.repos {
+                    let _ = index::index_repo(&mut c, repo, &cfg.since, false);
+                }
+            }
+        });
+    }
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Some(id) = msg.get("id").cloned() else { continue }; // notification
+        let method = msg["method"].as_str().unwrap_or_default();
+        let reply = match method {
+            "initialize" => json!({
+                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "atlas", "version": env!("CARGO_PKG_VERSION") }
+            }),
+            "ping" => json!({}),
+            "tools/list" => json!({ "tools": tools() }),
+            "tools/call" => {
+                let name = msg["params"]["name"].as_str().unwrap_or_default();
+                let args = &msg["params"]["arguments"];
+                match call(&cfg, &conn, name, args) {
+                    Ok(v) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v)? }] }),
+                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
+                }
+            }
+            _ => {
+                writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {method}") } }))?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": reply }))?;
+        stdout.flush()?;
+    }
+    Ok(())
+}
+
+fn s<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
+    args.get(k).and_then(Value::as_str).filter(|v| !v.is_empty())
+}
+
+fn call(cfg: &Config, conn: &Connection, name: &str, args: &Value) -> Result<Value> {
+    match name {
+        "find_feature" => {
+            let q = s(args, "query").context("query is required")?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+            query::search(conn, cfg, q, s(args, "repo"), limit)
+        }
+        "where_is" => query::where_is(conn, cfg, s(args, "query").context("query is required")?, s(args, "repo")),
+        "compare_branches" => query::compare(
+            conn,
+            cfg,
+            s(args, "repo").context("repo is required")?,
+            s(args, "source").context("source is required")?,
+            s(args, "destination").context("destination is required")?,
+        ),
+        "list_repos" => query::repos(conn, cfg),
+        "reindex" => {
+            let fetch = args.get("fetch").and_then(Value::as_bool).unwrap_or(false);
+            let mut c = db::open(&cfg.db)?;
+            let mut out = Vec::new();
+            for repo in &cfg.repos {
+                let st = index::index_repo(&mut c, repo, &cfg.since, fetch)?;
+                out.push(json!({ "repo": repo.name, "branches": st.branches, "moved": st.branches_changed, "new_commits": st.new_commits, "changes": st.changes }));
+            }
+            Ok(json!(out))
+        }
+        _ => anyhow::bail!("unknown tool {name}"),
+    }
+}

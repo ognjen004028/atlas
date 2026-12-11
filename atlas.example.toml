@@ -1,0 +1,47 @@
+# Copy to atlas.toml (next to atlas.exe, or ~/.atlas/atlas.toml) and fill in.
+# atlas.toml is in .gitignore: keep real paths, remote names and org URLs out of git.
+
+# Only commits newer than this are indexed. Anything `git rev-list --since` accepts.
+since = "12 months ago"
+
+# Port for `atlas serve` (bound to 127.0.0.1 only).
+# port = 4377
+
+# Where the index lives. Default: ~/.atlas/atlas.db
+# db = "~/.atlas/atlas.db"
+
+# Claude CLI used by `atlas enrich`. Default: `claude` on PATH, else the one the
+# Claude desktop app ships. Model for summaries and keywords:
+# claude_bin = "C:/path/to/claude.exe"
+# enrich_model = "haiku"
+
+# "Port ->" link shown where a change is missing. Placeholders: {repo} {key} {branch} {shas}
+# porter_url = "http://localhost:5000/port?repo={repo}&change={key}&to={branch}&commits={shas}"
+
+[[repo]]
+name = "my-product"
+path = "C:/src/my-product"
+
+# Regexes over short ref names (as `git for-each-ref` prints them: origin/main, client/release/r5...).
+branches = [
+  '^origin/main$',
+  '^origin/release/release-\d+$',
+]
+
+# Lines that are replayed into each other rather than merged (for example an auth variant).
+# The first pair is preselected in Compare.
+twins = [
+  ["origin/release/release-5", "origin/release/release-5-variant"],
+]
+
+# Work item ids in subjects and branch names. Default: \b(\d{5,7})\b
+work_item_patterns = ['\b(\d{5,7})\b']
+
+# Optional links. Placeholders: {sha} {id}
+# commit_url    = "https://dev.azure.com/org/project/_git/repo/commit/{sha}"
+# work_item_url = "https://dev.azure.com/org/project/_workitems/edit/{id}"
+# pr_url        = "https://dev.azure.com/org/project/_git/repo/pullrequest/{id}"
+
+# Subjects that never become a change of their own (sync merges and similar).
+# Default covers "Merge branch ...", "Merge remote-tracking ...", "chore: merge ...", "Dev/sync with main".
+# ignore_subjects = '(?i)^merge '

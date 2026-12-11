@@ -1,0 +1,419 @@
+//! Indexing: tracked branches -> commits -> changes.
+//!
+//! A *change* is one piece of work as people talk about it: a work item, else a pull request,
+//! else a commit. Commits are grouped with a union-find over four links: shared work item,
+//! shared PR, shared patch-id, shared normalised subject (the subject link is what pairs a
+//! release line with a twin it is replayed into, where SHA and patch-id differ). A PR merge is also linked to
+//! the commits it brought in. Within a change, commits that are copies of each other form a
+//! *class*; a change is fully on a branch when every class has a commit there.
+
+use crate::config::RepoConfig;
+use crate::git;
+use anyhow::Result;
+use regex::Regex;
+use rusqlite::{Connection, params};
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+static PR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^merged pr (\d+):\s*").unwrap());
+static CONVENTIONAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-z]+(\([^)]*\))?!?:\s*").unwrap());
+static LEADING_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#?\d{4,7}\b[\s:\-]*").unwrap());
+static TRAILING_PR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\(#\d+\)$").unwrap());
+static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+static RELATED_WI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)related work items?:\s*((?:#\d+[,\s]*)+)").unwrap());
+static HASH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)").unwrap());
+
+/// Commits brought in by one merge, walked from its second parent, above which the merge is
+/// treated as a sync of two lines rather than a feature landing.
+const MAX_MERGE_WALK: usize = 60;
+
+pub fn pr_number(subject: &str) -> Option<i64> {
+    PR_RE.captures(subject).and_then(|c| c[1].parse().ok())
+}
+
+pub fn normalize_subject(subject: &str) -> String {
+    let s = PR_RE.replace(subject.trim(), "");
+    let s = CONVENTIONAL_RE.replace(&s, "");
+    let s = LEADING_ID_RE.replace(&s, "");
+    let s = TRAILING_PR_RE.replace(&s, "");
+    let s = WS_RE.replace_all(&s, " ");
+    s.trim().trim_end_matches(['.', '!']).to_lowercase()
+}
+
+pub fn work_items(repo: &RepoConfig, subject: &str, body: &str) -> Vec<i64> {
+    let stripped = PR_RE.replace(subject, "");
+    let mut ids: Vec<i64> = repo
+        .work_item_patterns
+        .iter()
+        .flat_map(|re| re.captures_iter(&stripped).filter_map(|c| c.get(1)?.as_str().parse().ok()).collect::<Vec<_>>())
+        .collect();
+    if let Some(c) = RELATED_WI_RE.captures(body) {
+        ids.extend(HASH_ID_RE.captures_iter(&c[1]).filter_map(|m| m[1].parse::<i64>().ok()));
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+fn linkable_subject(repo: &RepoConfig, norm: &str, subject: &str, is_merge: bool) -> bool {
+    norm.len() >= 12 && !is_merge_like(subject, is_merge) && !repo.ignore_subjects.is_match(subject)
+}
+
+fn is_merge_like(subject: &str, is_merge: bool) -> bool {
+    let s = subject.trim_start().to_lowercase();
+    (is_merge && pr_number(subject).is_none()) || s.starts_with("merge ") || s.starts_with("merge:")
+}
+
+#[derive(Default, Debug)]
+pub struct IndexStats {
+    pub branches: usize,
+    pub branches_changed: usize,
+    pub new_commits: usize,
+    pub changes: usize,
+}
+
+pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: bool) -> Result<IndexStats> {
+    let mut stats = IndexStats::default();
+    if fetch {
+        git::fetch(&repo.path)?;
+    }
+    conn.execute(
+        "INSERT INTO repos(name, path) VALUES(?1, ?2) ON CONFLICT(name) DO UPDATE SET path = excluded.path",
+        params![repo.name, repo.path.to_string_lossy()],
+    )?;
+    let repo_id: i64 = conn.query_row("SELECT id FROM repos WHERE name = ?1", [&repo.name], |r| r.get(0))?;
+
+    let tracked: Vec<(String, String)> = git::list_refs(&repo.path)?
+        .into_iter()
+        .filter(|(name, _)| repo.branches.iter().any(|re| re.is_match(name)))
+        .collect();
+    stats.branches = tracked.len();
+
+    // Drop branches that are gone or no longer tracked.
+    let tracked_names: HashSet<&str> = tracked.iter().map(|(n, _)| n.as_str()).collect();
+    let existing: Vec<(i64, String)> = {
+        let mut st = conn.prepare("SELECT id, name FROM branches WHERE repo_id = ?1")?;
+        st.query_map([repo_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
+    for (id, name) in &existing {
+        if !tracked_names.contains(name.as_str()) {
+            conn.execute("DELETE FROM branch_commits WHERE branch_id = ?1", [id])?;
+            conn.execute("DELETE FROM branches WHERE id = ?1", [id])?;
+        }
+    }
+
+    // Refresh reachability for branches whose tip moved.
+    let mut all_shas: HashSet<String> = HashSet::new();
+    for (name, tip) in &tracked {
+        conn.execute(
+            "INSERT INTO branches(repo_id, name, tip) VALUES(?1, ?2, ?3) ON CONFLICT(repo_id, name) DO UPDATE SET tip = excluded.tip",
+            params![repo_id, name, tip],
+        )?;
+        let (branch_id, indexed_tip): (i64, Option<String>) = conn.query_row(
+            "SELECT id, indexed_tip FROM branches WHERE repo_id = ?1 AND name = ?2",
+            params![repo_id, name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if indexed_tip.as_deref() == Some(tip.as_str()) {
+            continue;
+        }
+        stats.branches_changed += 1;
+        let reachable = git::rev_list(&repo.path, tip, since)?;
+        let fp: HashSet<String> = git::rev_list_first_parent(&repo.path, tip, since)?.into_iter().collect();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM branch_commits WHERE branch_id = ?1", [branch_id])?;
+        {
+            let mut ins = tx.prepare("INSERT OR IGNORE INTO branch_commits(branch_id, sha, fp) VALUES(?1, ?2, ?3)")?;
+            for sha in &reachable {
+                ins.execute(params![branch_id, sha, fp.contains(sha) as i32])?;
+            }
+        }
+        tx.execute("UPDATE branches SET indexed_tip = ?1 WHERE id = ?2", params![tip, branch_id])?;
+        tx.commit()?;
+        all_shas.extend(reachable);
+    }
+
+    // Fetch metadata and patch-ids for commits we have not seen yet.
+    let known: HashSet<String> = {
+        let mut st = conn.prepare("SELECT sha FROM commits WHERE repo_id = ?1")?;
+        st.query_map([repo_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let new: Vec<String> = all_shas.into_iter().filter(|s| !known.contains(s)).collect();
+    stats.new_commits = new.len();
+    for chunk in new.chunks(2000) {
+        let metas = git::log_meta(&repo.path, chunk)?;
+        let pids: HashMap<String, String> = git::patch_ids(&repo.path, chunk)?.into_iter().collect();
+        let tx = conn.transaction()?;
+        {
+            let mut ins = tx.prepare(
+                "INSERT OR REPLACE INTO commits(repo_id, sha, parents, author, time, subject, norm_subject, body, files, patch_id, pr, work_items)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            )?;
+            for c in metas {
+                let wis = work_items(repo, &c.subject, &c.body);
+                ins.execute(params![
+                    repo_id,
+                    c.sha,
+                    c.parents.join(" "),
+                    c.author,
+                    c.time,
+                    c.subject,
+                    normalize_subject(&c.subject),
+                    c.body,
+                    c.files.join("\n"),
+                    pids.get(&c.sha),
+                    pr_number(&c.subject),
+                    wis.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "),
+                ])?;
+            }
+        }
+        tx.commit()?;
+    }
+
+    if stats.branches_changed > 0 || stats.new_commits > 0 {
+        stats.changes = rebuild_changes(conn, repo, repo_id)?;
+    } else {
+        stats.changes = conn.query_row("SELECT COUNT(*) FROM changes WHERE repo_id = ?1", [repo_id], |r| r.get::<_, i64>(0))? as usize;
+    }
+    Ok(stats)
+}
+
+struct Row {
+    sha: String,
+    parents: Vec<String>,
+    time: i64,
+    subject: String,
+    norm: String,
+    files: String,
+    patch_id: Option<String>,
+    pr: Option<i64>,
+    wis: Vec<i64>,
+}
+
+struct Dsu(Vec<usize>);
+impl Dsu {
+    fn new(n: usize) -> Self {
+        Dsu((0..n).collect())
+    }
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.0[x] != x {
+            self.0[x] = self.0[self.0[x]];
+            x = self.0[x];
+        }
+        x
+    }
+    fn union(&mut self, a: usize, b: usize) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra != rb {
+            self.0[ra.max(rb)] = ra.min(rb);
+        }
+    }
+}
+
+fn link_by<K: std::hash::Hash + Eq>(dsu: &mut Dsu, keys: impl Iterator<Item = (usize, K)>) {
+    let mut first: HashMap<K, usize> = HashMap::new();
+    for (i, k) in keys {
+        match first.get(&k) {
+            Some(&j) => dsu.union(i, j),
+            None => {
+                first.insert(k, i);
+            }
+        }
+    }
+}
+
+pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -> Result<usize> {
+    let rows: Vec<Row> = {
+        let mut st = conn.prepare(
+            "SELECT sha, parents, time, subject, norm_subject, files, patch_id, pr, work_items FROM commits c
+             WHERE repo_id = ?1 AND EXISTS(SELECT 1 FROM branch_commits bc JOIN branches b ON b.id = bc.branch_id
+                                          WHERE b.repo_id = ?1 AND bc.sha = c.sha)",
+        )?;
+        st.query_map([repo_id], |r| {
+            let parents: String = r.get(1)?;
+            let wis: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
+            Ok(Row {
+                sha: r.get(0)?,
+                parents: parents.split_whitespace().map(str::to_string).collect(),
+                time: r.get(2)?,
+                subject: r.get(3)?,
+                norm: r.get(4)?,
+                files: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                patch_id: r.get(6)?,
+                pr: r.get(7)?,
+                wis: wis.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
+            })
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    let idx: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.sha.as_str(), i)).collect();
+
+    // Commits on the first-parent line of any tracked branch: a merge walk stops there.
+    let mainline: HashSet<String> = {
+        let mut st = conn.prepare(
+            "SELECT DISTINCT bc.sha FROM branch_commits bc JOIN branches b ON b.id = bc.branch_id WHERE b.repo_id = ?1 AND bc.fp = 1",
+        )?;
+        st.query_map([repo_id], |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+
+    let n = rows.len();
+    let mut dsu = Dsu::new(n);
+    link_by(&mut dsu, rows.iter().enumerate().flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
+    link_by(&mut dsu, rows.iter().enumerate().filter_map(|(i, r)| r.pr.map(|p| (i, p))));
+    link_by(&mut dsu, rows.iter().enumerate().filter_map(|(i, r)| r.patch_id.clone().map(|p| (i, p))));
+    link_by(
+        &mut dsu,
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| linkable_subject(repo, &r.norm, &r.subject, r.parents.len() > 1))
+            .map(|(i, r)| (i, r.norm.clone())),
+    );
+
+    // A merge is linked to the short side branch it brought in (a PR or a feature branch).
+    for (i, r) in rows.iter().enumerate() {
+        if r.parents.len() < 2 {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        let mut stack = vec![r.parents[1].as_str()];
+        let mut members = Vec::new();
+        let mut too_big = false;
+        while let Some(sha) = stack.pop() {
+            if mainline.contains(sha) || !seen.insert(sha) {
+                continue;
+            }
+            let Some(&j) = idx.get(sha) else { continue };
+            members.push(j);
+            if members.len() > MAX_MERGE_WALK {
+                too_big = true;
+                break;
+            }
+            stack.extend(rows[j].parents.iter().map(String::as_str));
+        }
+        if !too_big {
+            for j in members {
+                dsu.union(i, j);
+            }
+        }
+    }
+
+    // Group into changes.
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let root = dsu.find(i);
+        groups.entry(root).or_default().push(i);
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute("UPDATE commits SET change_id = NULL, class_id = NULL WHERE repo_id = ?1", [repo_id])?;
+    tx.execute("DELETE FROM changes_fts WHERE rowid IN (SELECT id FROM changes WHERE repo_id = ?1)", [repo_id])?;
+    tx.execute("DELETE FROM changes WHERE repo_id = ?1", [repo_id])?;
+    let mut count = 0usize;
+    {
+        let mut ins_change = tx.prepare(
+            "INSERT INTO changes(repo_id, key, title, work_items, prs, first_time, last_time, files, summary, keywords)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                    (SELECT summary FROM enrich_cache WHERE repo = ?9 AND key = ?2),
+                    (SELECT keywords FROM enrich_cache WHERE repo = ?9 AND key = ?2))",
+        )?;
+        let mut upd_commit = tx.prepare("UPDATE commits SET change_id = ?1, class_id = ?2 WHERE repo_id = ?3 AND sha = ?4")?;
+        let mut ins_fts = tx.prepare(
+            "INSERT INTO changes_fts(rowid, key, title, keywords, summary, subjects, files) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+
+        for members in groups.values() {
+            let mut members = members.clone();
+            members.sort_by_key(|&i| rows[i].time);
+            let real: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let r = &rows[i];
+                    !(is_merge_like(&r.subject, r.parents.len() > 1) || repo.ignore_subjects.is_match(&r.subject))
+                })
+                .collect();
+            if real.is_empty() {
+                continue; // only sync merges and noise
+            }
+            let mut wis: Vec<i64> = members.iter().flat_map(|&i| rows[i].wis.iter().copied()).collect();
+            wis.sort_unstable();
+            wis.dedup();
+            let mut prs: Vec<i64> = members.iter().filter_map(|&i| rows[i].pr).collect();
+            prs.sort_unstable();
+            prs.dedup();
+            let key = if let Some(w) = wis.first() {
+                format!("wi:{w}")
+            } else if let Some(p) = prs.first() {
+                format!("pr:{p}")
+            } else {
+                format!("c:{}", &rows[real[0]].sha)
+            };
+            let title_row = real
+                .iter()
+                .copied()
+                .find(|&i| rows[i].pr.is_some())
+                .unwrap_or(real[0]);
+            let title = PR_RE.replace(rows[title_row].subject.trim(), "").to_string();
+            let mut files: Vec<&str> = real.iter().flat_map(|&i| rows[i].files.lines()).collect();
+            files.sort_unstable();
+            files.dedup();
+            let files_text = files.join("\n");
+            let subjects: Vec<&str> = {
+                let mut s: Vec<&str> = real.iter().map(|&i| rows[i].subject.as_str()).collect();
+                s.dedup();
+                s
+            };
+            let first_time = rows[members[0]].time;
+            let last_time = rows[*members.last().unwrap()].time;
+            ins_change.execute(params![
+                repo_id,
+                key,
+                title,
+                wis.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "),
+                prs.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(" "),
+                first_time,
+                last_time,
+                files_text,
+                repo.name,
+            ])?;
+            let change_id = tx.last_insert_rowid();
+            count += 1;
+
+            // Classes: copies of the same commit (patch-id or subject). Non-merge commits carry
+            // the work; when a change has only merges (a squashed PR), the merges are the work.
+            let non_merge: Vec<usize> = real.iter().copied().filter(|&i| rows[i].parents.len() < 2).collect();
+            let class_members = if non_merge.is_empty() { real.clone() } else { non_merge };
+            let mut cdsu = Dsu::new(class_members.len());
+            link_by(&mut cdsu, class_members.iter().enumerate().filter_map(|(k, &i)| rows[i].patch_id.clone().map(|p| (k, p))));
+            link_by(
+                &mut cdsu,
+                class_members
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| rows[**i].norm.len() >= 12)
+                    .map(|(k, &i)| (k, rows[i].norm.clone())),
+            );
+            let class_of: HashMap<usize, i64> =
+                class_members.iter().enumerate().map(|(k, &i)| (i, cdsu.find(k) as i64)).collect();
+            for &i in &members {
+                upd_commit.execute(params![change_id, class_of.get(&i), repo_id, rows[i].sha])?;
+            }
+            let (summary, keywords): (Option<String>, Option<String>) = tx.query_row(
+                "SELECT summary, keywords FROM changes WHERE id = ?1",
+                [change_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ins_fts.execute(params![
+                change_id,
+                key.replace(':', " "),
+                title,
+                keywords.unwrap_or_default(),
+                summary.unwrap_or_default(),
+                subjects.join("\n"),
+                files_text,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    Ok(count)
+}

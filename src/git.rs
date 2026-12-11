@@ -1,0 +1,163 @@
+use anyhow::{Context, Result, bail};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn git(repo: &Path) -> Command {
+    let mut c = Command::new("git");
+    c.arg("-C").arg(repo);
+    c.env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+fn run(mut c: Command) -> Result<String> {
+    let out = c.stderr(Stdio::piped()).stdout(Stdio::piped()).output().context("running git")?;
+    if !out.status.success() {
+        bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs git with `input` on stdin, returning stdout. Stdin is written from a thread so large
+/// inputs and outputs cannot deadlock.
+fn run_stdin(mut c: Command, input: String) -> Result<String> {
+    let mut child = c
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("spawning git")?;
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out)?;
+    let mut err = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut err)?;
+    let status = child.wait()?;
+    let _ = writer.join();
+    if !status.success() {
+        bail!("git failed: {}", err.trim());
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+pub fn fetch(repo: &Path) -> Result<()> {
+    let mut c = git(repo);
+    c.args(["fetch", "--all", "--prune", "--quiet"]);
+    run(c).map(|_| ())
+}
+
+/// (short ref name, sha) for local and remote-tracking branches.
+pub fn list_refs(repo: &Path) -> Result<Vec<(String, String)>> {
+    let mut c = git(repo);
+    c.args(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads", "refs/remotes"]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(name, _)| !name.ends_with("/HEAD"))
+        .map(|(n, s)| (n.to_string(), s.to_string()))
+        .collect())
+}
+
+pub fn rev_list(repo: &Path, rev: &str, since: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", &format!("--since={since}"), rev, "--"]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
+pub fn rev_list_first_parent(repo: &Path, rev: &str, since: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", "--first-parent", &format!("--since={since}"), rev, "--"]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
+/// First-parent commits of `a` that are not reachable from `b`, oldest first.
+pub fn first_parent_gap(repo: &Path, a: &str, b: &str, since: &str) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", "--first-parent", "--reverse", &format!("--since={since}"), a, &format!("^{b}"), "--"]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
+pub struct RawCommit {
+    pub sha: String,
+    pub parents: Vec<String>,
+    pub author: String,
+    pub time: i64,
+    pub subject: String,
+    pub body: String,
+    pub files: Vec<String>,
+}
+
+const LOCK_EXCLUDES: [&str; 4] = [":(exclude,glob)**/package-lock.json", ":(exclude,glob)**/pnpm-lock.yaml", ":(exclude,glob)**/yarn.lock", ":(exclude,glob)**/*.lock"];
+
+pub fn log_meta(repo: &Path, shas: &[String]) -> Result<Vec<RawCommit>> {
+    if shas.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut c = git(repo);
+    c.args([
+        "log",
+        "--no-walk=unsorted",
+        "--stdin",
+        "--no-color",
+        "--name-only",
+        "--format=%x1e%H%x1f%P%x1f%an%x1f%ct%x1f%s%x1f%b%x1f",
+    ]);
+    let out = run_stdin(c, shas.join("\n") + "\n")?;
+    let mut commits = Vec::with_capacity(shas.len());
+    for rec in out.split('\x1e').filter(|r| !r.trim().is_empty()) {
+        let parts: Vec<&str> = rec.splitn(7, '\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        commits.push(RawCommit {
+            sha: parts[0].trim().to_string(),
+            parents: parts[1].split_whitespace().map(str::to_string).collect(),
+            author: parts[2].to_string(),
+            time: parts[3].trim().parse().unwrap_or(0),
+            subject: parts[4].to_string(),
+            body: parts[5].trim().to_string(),
+            files: parts[6].lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
+        });
+    }
+    Ok(commits)
+}
+
+/// (sha, stable patch-id) for the non-merge commits among `shas`. Lock files are left out of
+/// the diff so a regenerated lockfile does not hide an otherwise identical cherry-pick.
+pub fn patch_ids(repo: &Path, shas: &[String]) -> Result<Vec<(String, String)>> {
+    if shas.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut log = git(repo);
+    log.args(["log", "--no-walk=unsorted", "--stdin", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--format=commit %H", "--", "."]);
+    log.args(LOCK_EXCLUDES);
+    let mut log = log.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("spawning git log")?;
+    let mut stdin = log.stdin.take().unwrap();
+    let input = shas.join("\n") + "\n";
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let mut pid = git(repo);
+    pid.args(["patch-id", "--stable"]);
+    let out = pid
+        .stdin(Stdio::from(log.stdout.take().unwrap()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .context("running git patch-id")?;
+    let _ = writer.join();
+    let _ = log.wait();
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .map(|(p, s)| (s.to_string(), p.to_string()))
+        .collect())
+}
