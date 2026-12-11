@@ -6,6 +6,7 @@ mod index;
 mod mcp;
 mod query;
 mod web;
+mod workitems;
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,12 @@ usage:
   atlas mcp                    MCP server on stdio
   atlas search <text>          search from the terminal
   atlas where <id|sha|text>    branches that have a change
+  atlas port <id|sha|text> <branch>
+                               cherry-pick script that brings a change onto a branch
+  atlas import <file.csv> [--repo NAME]
+                               work item titles from a CSV export (ID and Title columns)
+  atlas titles [--limit N]     work item titles from Azure DevOps (work_item_api in atlas.toml)
+  atlas version                the version of this binary
 
 options:
   --config <path>              atlas.toml (default: $ATLAS_CONFIG, ./atlas.toml, ~/.atlas/atlas.toml)";
@@ -37,6 +44,10 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        println!("atlas {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let cfg_path = config::locate(config_arg.as_deref())?;
     let cfg = config::load(&cfg_path)?;
     let rest = &args[1..];
@@ -49,15 +60,24 @@ fn main() -> Result<()> {
                 let s = index::index_repo(&mut conn, repo, &cfg.since, fetch)?;
                 println!(
                     "{}: {} branches ({} moved), {} new commits, {} changes in {:.1}s",
-                    repo.name, s.branches, s.branches_changed, s.new_commits, s.changes, t.elapsed().as_secs_f64()
+                    repo.name,
+                    s.branches,
+                    s.branches_changed,
+                    s.new_commits,
+                    s.changes,
+                    t.elapsed().as_secs_f64()
                 );
+                for e in &s.unresolved_envs {
+                    eprintln!("  environment {e} does not resolve to a commit");
+                }
             }
         }
         "enrich" => {
             let mut a = rest.to_vec();
             let limit = take_value(&mut a, "--limit").and_then(|v| v.parse().ok()).unwrap_or(200);
             let conn = db::open(&cfg.db)?;
-            let n = enrich::run(&conn, &cfg, limit, |done, ok| eprintln!("  {done} done ({ok} described in last batch)"))?;
+            let n =
+                enrich::run(&conn, &cfg, limit, |done, ok| eprintln!("  {done} done ({ok} described in last batch)"))?;
             println!("described {n} changes, {} left", enrich::pending_count(&conn)?);
         }
         "serve" => {
@@ -76,8 +96,48 @@ fn main() -> Result<()> {
                 bail!("give some text to search for");
             }
             let conn = db::open(&cfg.db)?;
-            let v = if cmd == "search" { query::search(&conn, &cfg, &q, None, 10)? } else { query::where_is(&conn, &cfg, &q, None)? };
+            let v = if cmd == "search" {
+                query::search(&conn, &cfg, &q, None, 10)?
+            } else {
+                query::where_is(&conn, &cfg, &q, None)?
+            };
             print_cards(&v);
+        }
+        "port" => {
+            let [q @ .., branch] = rest else { bail!("usage: atlas port <id|sha|text> <branch>") };
+            if q.is_empty() {
+                bail!("usage: atlas port <id|sha|text> <branch>");
+            }
+            let conn = db::open(&cfg.db)?;
+            let plan = query::port(&conn, &cfg, &q.join(" "), branch, None)?;
+            println!(
+                "# {}  {}",
+                plan["change"]["key"].as_str().unwrap_or(""),
+                plan["change"]["title"].as_str().unwrap_or("")
+            );
+            println!("{}", plan["script"].as_str().unwrap_or(""));
+        }
+        "import" => {
+            let mut a = rest.to_vec();
+            let repo = take_value(&mut a, "--repo");
+            let Some(path) = a.first() else { bail!("usage: atlas import <file.csv> [--repo NAME]") };
+            let mut conn = db::open(&cfg.db)?;
+            let (repo, n) = workitems::import_csv(&mut conn, &cfg, path, repo.as_deref())?;
+            println!("{repo}: {n} work item titles imported");
+        }
+        "titles" => {
+            let mut a = rest.to_vec();
+            let limit = take_value(&mut a, "--limit").and_then(|v| v.parse().ok()).unwrap_or(5000);
+            let mut conn = db::open(&cfg.db)?;
+            let mut any = false;
+            for repo in cfg.repos.iter().filter(|r| r.work_item_api.is_some()) {
+                any = true;
+                let n = workitems::fetch_titles(&mut conn, repo, limit)?;
+                println!("{}: {n} work item titles fetched", repo.name);
+            }
+            if !any {
+                bail!("no repo has work_item_api set in atlas.toml");
+            }
         }
         other => bail!("unknown command {other}\n\n{USAGE}"),
     }
@@ -96,7 +156,12 @@ fn print_cards(v: &serde_json::Value) {
         println!("nothing found");
     }
     for c in cards {
-        println!("{}  {}  [{}]", c["key"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""), c["repo"].as_str().unwrap_or(""));
+        println!(
+            "{}  {}  [{}]",
+            c["key"].as_str().unwrap_or(""),
+            c["title"].as_str().unwrap_or(""),
+            c["repo"].as_str().unwrap_or("")
+        );
         if let Some(s) = c["summary"].as_str().filter(|s| !s.is_empty()) {
             println!("    {s}");
         }
@@ -108,6 +173,7 @@ fn print_cards(v: &serde_json::Value) {
                         "direct" => "✓",
                         "cp" => "✓cp",
                         "partial" => "◐",
+                        "na" => "–",
                         _ => "✗",
                     };
                     format!("{} {}", mark, x["branch"].as_str().unwrap_or(""))

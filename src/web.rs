@@ -1,9 +1,9 @@
 use crate::config::Config;
-use crate::{db, enrich, index, query};
+use crate::{db, enrich, index, query, workitems};
 use anyhow::Result;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -57,6 +57,8 @@ pub async fn serve(cfg: Config, conn: Connection, open: bool) -> Result<()> {
         .route("/api/change/{id}", get(change))
         .route("/api/matrix", get(matrix))
         .route("/api/compare", get(compare))
+        .route("/api/port", get(port_plan))
+        .route("/api/import", post(import).layer(DefaultBodyLimit::max(64 << 20)))
         .route("/api/status", get(status))
         .route("/api/index", post(start_index))
         .route("/api/enrich", post(start_enrich))
@@ -69,7 +71,11 @@ pub async fn serve(cfg: Config, conn: Connection, open: bool) -> Result<()> {
     }
     // Pick up branches that moved since the last run, without fetching.
     spawn_index(state, false);
-    axum::serve(listener, app).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
     Ok(())
 }
 
@@ -150,6 +156,52 @@ async fn compare(State(s): S, Query(q): Query<CompareQ>) -> ApiResult {
     Ok(Json(v))
 }
 
+#[derive(Deserialize)]
+struct PortQ {
+    id: i64,
+    branch: String,
+}
+async fn port_plan(State(s): S, Query(q): Query<PortQ>) -> ApiResult {
+    let conn = s.conn.lock().unwrap();
+    Ok(Json(query::port_plan(&conn, &s.cfg, q.id, &q.branch)?))
+}
+
+#[derive(Deserialize)]
+struct ImportQ {
+    repo: String,
+}
+/// Work item titles from a CSV export, sent as the request body.
+async fn import(State(s): S, Query(q): Query<ImportQ>, body: String) -> ApiResult {
+    // Import rebuilds the repo's changes: never while an index or enrich job is running.
+    {
+        let mut job = s.job.lock().unwrap();
+        if job.running {
+            return Err(ApiError(anyhow::anyhow!("a job is running ({}); import when it is done", job.kind)));
+        }
+        *job = Job { running: true, kind: "import".into(), message: "importing work item titles".into() };
+    }
+    let s2 = s.clone();
+    let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let rc =
+            s2.cfg.repos.iter().find(|r| r.name == q.repo).ok_or_else(|| anyhow::anyhow!("unknown repo {}", q.repo))?;
+        let items = workitems::items_from_csv(&body)?;
+        let mut conn = s2.conn.lock().unwrap();
+        let n = workitems::save(&conn, &rc.name, &items)?;
+        workitems::refresh(&mut conn, rc)?;
+        Ok(json!({ "imported": n }))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    let mut job = s.job.lock().unwrap();
+    job.running = false;
+    job.message = match &result {
+        Ok(v) => format!("{} work item titles imported", v["imported"]),
+        Err(e) => format!("import failed: {e:#}"),
+    };
+    Ok(Json(result?))
+}
+
 async fn status(State(s): S) -> ApiResult {
     let job = s.job.lock().unwrap().clone();
     let pending = enrich::pending_count(&s.conn.lock().unwrap()).unwrap_or(0);
@@ -204,7 +256,11 @@ fn spawn_index(st: Arc<AppState>, fetch: bool) {
         if job.running {
             return;
         }
-        *job = Job { running: true, kind: "index".into(), message: if fetch { "fetching".into() } else { "indexing".into() } };
+        *job = Job {
+            running: true,
+            kind: "index".into(),
+            message: if fetch { "fetching".into() } else { "indexing".into() },
+        };
     }
     tokio::task::spawn_blocking(move || {
         let mut msgs = Vec::new();
@@ -213,7 +269,21 @@ fn spawn_index(st: Arc<AppState>, fetch: bool) {
             for repo in &st.cfg.repos {
                 st.job.lock().unwrap().message = format!("indexing {}", repo.name);
                 let s = index::index_repo(&mut conn, repo, &st.cfg.since, fetch)?;
-                msgs.push(format!("{}: {} branches ({} moved), {} new commits, {} changes", repo.name, s.branches, s.branches_changed, s.new_commits, s.changes));
+                msgs.push(format!(
+                    "{}: {} branches ({} moved), {} new commits, {} changes",
+                    repo.name, s.branches, s.branches_changed, s.new_commits, s.changes
+                ));
+                for e in &s.unresolved_envs {
+                    msgs.push(format!("environment {e} does not resolve"));
+                }
+                // Titles for new work items, when Azure DevOps is configured and reachable.
+                if fetch && repo.work_item_api.is_some() {
+                    st.job.lock().unwrap().message = format!("work item titles for {}", repo.name);
+                    match workitems::fetch_titles(&mut conn, repo, 2000) {
+                        Ok(n) => msgs.push(format!("{n} work item titles")),
+                        Err(e) => msgs.push(format!("work item titles: {e:#}")),
+                    }
+                }
             }
             Ok(())
         })();

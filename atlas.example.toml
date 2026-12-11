@@ -15,7 +15,8 @@ since = "12 months ago"
 # claude_bin = "C:/path/to/claude.exe"
 # enrich_model = "haiku"
 
-# "Port ->" link shown where a change is missing. Placeholders: {repo} {key} {branch} {shas}
+# Port -> shows a cherry-pick script for every branch that lacks a change. Optionally also a link
+# to a tool of your own. Placeholders: {repo} {key} {branch} {shas}
 # porter_url = "http://localhost:5000/port?repo={repo}&change={key}&to={branch}&commits={shas}"
 
 [[repo]]
@@ -28,14 +29,27 @@ branches = [
   '^origin/release/release-\d+$',
 ]
 
-# Lines that are replayed into each other rather than merged (for example an auth variant).
-# The first pair is preselected in Compare.
+# Lines that are replayed into each other rather than merged (for example the same release with
+# and without a new auth stack). Variant line first. The first pair is preselected in Compare.
 twins = [
-  ["origin/release/release-5", "origin/release/release-5-variant"],
+  ["origin/release/release-5-variant", "origin/release/release-5"],
 ]
+
+# Commits that only touch these paths, or whose subject matches variant_only_subjects, belong to
+# the variant line alone: on the second line of a pair they show "-" instead of missing, and
+# Compare and Port leave them out.
+# variant_only_paths = ['(^|/)msal\.config\.ts$', '/auth\.service\.ts$', '/pages/(login|logout)/']
+# variant_only_subjects = '(?i)\b(jwt|msal)\b'
+# variant_label = "JWT only"
 
 # Work item ids in subjects and branch names. Default: \b(\d{5,7})\b
 work_item_patterns = ['\b(\d{5,7})\b']
+
+# Work item titles from Azure DevOps (`atlas titles`, and Fetch & index in the web UI). The token,
+# a PAT with Work Items (Read), is read from ATLAS_ADO_TOKEN or the variable named here.
+# Without API access, `atlas import query.csv` takes a CSV export instead.
+# work_item_api = "https://dev.azure.com/org"
+# work_item_token_env = "ATLAS_ADO_TOKEN"
 
 # Optional links. Placeholders: {sha} {id}
 # commit_url    = "https://dev.azure.com/org/project/_git/repo/commit/{sha}"
@@ -45,3 +59,9 @@ work_item_patterns = ['\b(\d{5,7})\b']
 # Subjects that never become a change of their own (sync merges and similar).
 # Default covers "Merge branch ...", "Merge remote-tracking ...", "chore: merge ...", "Dev/sync with main".
 # ignore_subjects = '(?i)^merge '
+
+# Environments: a name and what is deployed there (branch, tag or sha). Shown like branches.
+# Keep these last in the [[repo]]: keys below a [[repo.environment]] line belong to it.
+# [[repo.environment]]
+# name = "PROD"
+# ref = "origin/release/release-5"

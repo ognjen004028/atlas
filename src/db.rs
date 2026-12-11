@@ -6,7 +6,8 @@ const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS repos(
   id INTEGER PRIMARY KEY,
   name TEXT UNIQUE NOT NULL,
-  path TEXT NOT NULL
+  path TEXT NOT NULL,
+  rebuild_key TEXT
 );
 CREATE TABLE IF NOT EXISTS branches(
   id INTEGER PRIMARY KEY,
@@ -14,6 +15,8 @@ CREATE TABLE IF NOT EXISTS branches(
   name TEXT NOT NULL,
   tip TEXT,
   indexed_tip TEXT,
+  kind TEXT NOT NULL DEFAULT 'branch',
+  ref TEXT,
   UNIQUE(repo_id, name)
 );
 CREATE TABLE IF NOT EXISTS commits(
@@ -31,6 +34,7 @@ CREATE TABLE IF NOT EXISTS commits(
   work_items TEXT,
   change_id INTEGER,
   class_id INTEGER,
+  variant INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(repo_id, sha)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS commits_change ON commits(change_id);
@@ -53,6 +57,7 @@ CREATE TABLE IF NOT EXISTS changes(
   files TEXT,
   summary TEXT,
   keywords TEXT,
+  variant INTEGER NOT NULL DEFAULT 0,
   UNIQUE(repo_id, key)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS changes_fts USING fts5(
@@ -66,7 +71,38 @@ CREATE TABLE IF NOT EXISTS enrich_cache(
   keywords TEXT NOT NULL,
   PRIMARY KEY(repo, key)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS work_items(
+  repo TEXT NOT NULL,
+  id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  type TEXT,
+  state TEXT,
+  PRIMARY KEY(repo, id)
+) WITHOUT ROWID;
 "#;
+
+/// Columns added after the first release: (table, column, definition).
+const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
+    ("repos", "rebuild_key", "TEXT"),
+    ("branches", "kind", "TEXT NOT NULL DEFAULT 'branch'"),
+    ("branches", "ref", "TEXT"),
+    ("commits", "variant", "INTEGER NOT NULL DEFAULT 0"),
+    ("changes", "variant", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn migrate(conn: &Connection) -> Result<()> {
+    for (table, column, def) in ADDED_COLUMNS {
+        let has: bool = conn.query_row(
+            &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {def}"))?;
+        }
+    }
+    Ok(())
+}
 
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
@@ -77,5 +113,6 @@ pub fn open(path: &Path) -> Result<Connection> {
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-8000; PRAGMA busy_timeout=5000;",
     )?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
 }

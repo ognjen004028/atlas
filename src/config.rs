@@ -34,6 +34,28 @@ pub struct RawRepo {
     pub pr_url: Option<String>,
     /// Subjects matching this are noise (sync merges and similar) and never become changes.
     pub ignore_subjects: Option<String>,
+    /// A commit whose files all match one of these belongs to the first line of a twin pair
+    /// only (for example an auth stack) and is never expected on the second line.
+    #[serde(default)]
+    pub variant_only_paths: Vec<String>,
+    /// Subjects that mark a commit or change as variant-only, as above.
+    pub variant_only_subjects: Option<String>,
+    /// Label for variant-only changes in the UI. Default "variant only".
+    pub variant_label: Option<String>,
+    /// Environments: a name and the ref deployed there (tracked branch, other branch, tag or sha).
+    #[serde(default, rename = "environment")]
+    pub environments: Vec<RawEnv>,
+    /// Azure DevOps organisation URL for work item titles, e.g. https://dev.azure.com/org
+    pub work_item_api: Option<String>,
+    /// Environment variable holding a personal access token with Work Items (Read). Default ATLAS_ADO_TOKEN.
+    pub work_item_token_env: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RawEnv {
+    pub name: String,
+    #[serde(rename = "ref")]
+    pub git_ref: String,
 }
 
 pub struct Config {
@@ -56,6 +78,53 @@ pub struct RepoConfig {
     pub work_item_url: Option<String>,
     pub pr_url: Option<String>,
     pub ignore_subjects: Regex,
+    pub variant_only_paths: Vec<Regex>,
+    pub variant_only_subjects: Option<Regex>,
+    pub variant_label: String,
+    pub environments: Vec<Env>,
+    pub work_item_api: Option<String>,
+    pub work_item_token_env: String,
+}
+
+pub struct Env {
+    pub name: String,
+    pub git_ref: String,
+}
+
+impl RepoConfig {
+    /// Second lines of twin pairs: where variant-only changes are not expected.
+    pub fn is_base_line(&self, branch: &str) -> bool {
+        self.twins.iter().any(|t| t[1] == branch)
+    }
+
+    /// Settings that shape changes without touching git: when they differ from the last
+    /// index, changes are rebuilt even if no branch moved.
+    pub fn rebuild_key(&self) -> String {
+        let paths: Vec<&str> = self.variant_only_paths.iter().map(Regex::as_str).collect();
+        format!(
+            "v1|{}|{}|{}",
+            self.ignore_subjects.as_str(),
+            paths.join("\u{1f}"),
+            self.variant_only_subjects.as_ref().map_or("", Regex::as_str)
+        )
+    }
+
+    pub fn is_variant_subject(&self, subject: &str) -> bool {
+        self.variant_only_subjects.as_ref().is_some_and(|re| re.is_match(subject))
+    }
+
+    /// Non-empty file list that only touches variant-only paths.
+    pub fn is_variant_files<'a>(&self, mut files: impl Iterator<Item = &'a str>) -> bool {
+        if self.variant_only_paths.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        let all = files.all(|f| {
+            any = true;
+            self.variant_only_paths.iter().any(|re| re.is_match(f))
+        });
+        any && all
+    }
 }
 
 const DEFAULT_WORK_ITEM_PATTERN: &str = r"\b(\d{5,7})\b";
@@ -125,6 +194,29 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
             .map(|p| Regex::new(p).with_context(|| format!("work item pattern {p}")))
             .collect::<Result<Vec<_>>>()?;
         let ignore = r.ignore_subjects.as_deref().unwrap_or(DEFAULT_IGNORE_SUBJECTS);
+        let variant_only_paths = r
+            .variant_only_paths
+            .iter()
+            .map(|p| Regex::new(p).with_context(|| format!("variant_only_paths {p}")))
+            .collect::<Result<Vec<_>>>()?;
+        let variant_only_subjects = r
+            .variant_only_subjects
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| Regex::new(s).context("variant_only_subjects"))
+            .transpose()?;
+        let mut env_names = std::collections::HashSet::new();
+        for e in &r.environments {
+            if e.name.trim().is_empty() || e.git_ref.trim().is_empty() {
+                bail!("[[repo.environment]] in {} needs a name and a ref", r.name);
+            }
+            if !env_names.insert(e.name.as_str()) {
+                bail!("environment {} appears twice in {}", e.name, r.name);
+            }
+            if branches.iter().any(|re| re.is_match(&e.name)) {
+                bail!("environment name {} in {} matches a tracked branch pattern; pick another name", e.name, r.name);
+            }
+        }
         repos.push(RepoConfig {
             name: r.name,
             path: expand(&r.path),
@@ -135,6 +227,15 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
             work_item_url: r.work_item_url,
             pr_url: r.pr_url,
             ignore_subjects: Regex::new(ignore).context("ignore_subjects")?,
+            variant_only_paths,
+            variant_only_subjects,
+            variant_label: r.variant_label.filter(|s| !s.is_empty()).unwrap_or_else(|| "variant only".into()),
+            environments: r.environments.into_iter().map(|e| Env { name: e.name, git_ref: e.git_ref }).collect(),
+            work_item_api: r.work_item_api.filter(|s| !s.is_empty()).map(|s| s.trim_end_matches('/').to_string()),
+            work_item_token_env: r
+                .work_item_token_env
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "ATLAS_ADO_TOKEN".into()),
         });
     }
     Ok(Config {

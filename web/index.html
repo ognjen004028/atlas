@@ -17,6 +17,8 @@
   <div class="tools">
     <select id="repo" title="Repository"></select>
     <button id="btn-index" title="git fetch --all, then index moved branches">Fetch &amp; index</button>
+    <button id="btn-import" title="Work item titles from a CSV export of a query (ID and Title columns)">Import titles</button>
+    <input id="csv" type="file" accept=".csv,text/csv" hidden>
     <button id="btn-enrich" title="Have Claude describe changes so search finds them by meaning">Describe</button>
   </div>
 </header>
@@ -33,7 +35,7 @@
       <input id="mq" type="search" placeholder="Filter changes">
       <label><input id="missing" type="checkbox"> only where something is missing</label>
     </div>
-    <div class="legend"><span class="st direct">✓</span> on branch <span class="st cp">✓cp</span> copied <span class="st partial">◐</span> partly <span class="st missing">✗</span> missing</div>
+    <div class="legend"><span class="st direct">✓</span> on branch <span class="st cp">✓cp</span> copied <span class="st partial">◐</span> partly <span class="st missing">✗</span> missing <span class="st na">–</span> not expected (variant only) <span class="env-key">PROD</span> environment</div>
     <div id="matrix" class="scroll"></div>
   </section>
 
@@ -43,7 +45,7 @@
       <button id="btn-compare">Compare</button>
       <button id="btn-copy" hidden>Copy cherry-picks</button>
     </div>
-    <p class="hint">First-parent commits of the left branch that the right branch does not have, oldest first. A commit counts as there when the right branch has one with the same patch-id or subject.</p>
+    <p class="hint">First-parent commits of the left side that the right side does not have, oldest first. A commit counts as there when the right side has one with the same patch-id or subject. Either side can be an environment.</p>
     <div id="compare"></div>
   </section>
 </main>

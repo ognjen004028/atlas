@@ -26,12 +26,8 @@ fn run(mut c: Command) -> Result<String> {
 /// Runs git with `input` on stdin, returning stdout. Stdin is written from a thread so large
 /// inputs and outputs cannot deadlock.
 fn run_stdin(mut c: Command, input: String) -> Result<String> {
-    let mut child = c
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("spawning git")?;
+    let mut child =
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("spawning git")?;
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(input.as_bytes());
@@ -66,6 +62,13 @@ pub fn list_refs(repo: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// The commit a ref, tag or sha points to, or None when it does not resolve.
+pub fn resolve(repo: &Path, rev: &str) -> Option<String> {
+    let mut c = git(repo);
+    c.args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]);
+    run(c).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
 pub fn rev_list(repo: &Path, rev: &str, since: &str) -> Result<Vec<String>> {
     let mut c = git(repo);
     c.args(["rev-list", &format!("--since={since}"), rev, "--"]);
@@ -95,7 +98,12 @@ pub struct RawCommit {
     pub files: Vec<String>,
 }
 
-const LOCK_EXCLUDES: [&str; 4] = [":(exclude,glob)**/package-lock.json", ":(exclude,glob)**/pnpm-lock.yaml", ":(exclude,glob)**/yarn.lock", ":(exclude,glob)**/*.lock"];
+const LOCK_EXCLUDES: [&str; 4] = [
+    ":(exclude,glob)**/package-lock.json",
+    ":(exclude,glob)**/pnpm-lock.yaml",
+    ":(exclude,glob)**/yarn.lock",
+    ":(exclude,glob)**/*.lock",
+];
 
 pub fn log_meta(repo: &Path, shas: &[String]) -> Result<Vec<RawCommit>> {
     if shas.is_empty() {
@@ -137,9 +145,21 @@ pub fn patch_ids(repo: &Path, shas: &[String]) -> Result<Vec<(String, String)>> 
         return Ok(vec![]);
     }
     let mut log = git(repo);
-    log.args(["log", "--no-walk=unsorted", "--stdin", "--no-merges", "-p", "--no-color", "--no-ext-diff", "--format=commit %H", "--", "."]);
+    log.args([
+        "log",
+        "--no-walk=unsorted",
+        "--stdin",
+        "--no-merges",
+        "-p",
+        "--no-color",
+        "--no-ext-diff",
+        "--format=commit %H",
+        "--",
+        ".",
+    ]);
     log.args(LOCK_EXCLUDES);
-    let mut log = log.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("spawning git log")?;
+    let mut log =
+        log.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("spawning git log")?;
     let mut stdin = log.stdin.take().unwrap();
     let input = shas.join("\n") + "\n";
     let writer = std::thread::spawn(move || {

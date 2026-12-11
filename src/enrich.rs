@@ -56,11 +56,11 @@ struct Item {
 }
 
 struct Pending {
-    id: i64,
     key: String,
     title: String,
     subjects: Vec<String>,
     files: Vec<String>,
+    work_items: Vec<String>,
 }
 
 pub fn pending_count(conn: &Connection) -> Result<i64> {
@@ -72,13 +72,16 @@ pub fn run(conn: &Connection, cfg: &Config, limit: usize, mut progress: impl FnM
     let bin = claude_bin(cfg).context("claude CLI not found; set claude_bin in atlas.toml")?;
     let mut done = 0usize;
     for repo in &cfg.repos {
-        let Ok(rid) = conn.query_row("SELECT id FROM repos WHERE name = ?1", [&repo.name], |r| r.get::<_, i64>(0)) else { continue };
+        let Ok(rid) = conn.query_row("SELECT id FROM repos WHERE name = ?1", [&repo.name], |r| r.get::<_, i64>(0))
+        else {
+            continue;
+        };
         while done < limit {
             let batch = pending(conn, rid, BATCH.min(limit - done))?;
             if batch.is_empty() {
                 break;
             }
-            let items = ask(&bin, &cfg.enrich_model, repo, &batch)?;
+            let items = ask_split(&bin, &cfg.enrich_model, repo, &batch)?;
             let tx = conn.unchecked_transaction()?;
             let mut n = 0;
             for it in items {
@@ -87,13 +90,23 @@ pub fn run(conn: &Connection, cfg: &Config, limit: usize, mut progress: impl FnM
                     "INSERT OR REPLACE INTO enrich_cache(repo, key, summary, keywords) VALUES(?1, ?2, ?3, ?4)",
                     params![repo.name, it.key, it.summary, it.keywords],
                 )?;
-                tx.execute("UPDATE changes SET summary = ?1, keywords = ?2 WHERE id = ?3", params![it.summary, it.keywords, p.id])?;
-                tx.execute("UPDATE changes_fts SET summary = ?1, keywords = ?2 WHERE rowid = ?3", params![it.summary, it.keywords, p.id])?;
+                // By key, not id: a rebuild elsewhere (index, import) may have renumbered changes.
+                tx.execute(
+                    "UPDATE changes SET summary = ?1, keywords = ?2 WHERE repo_id = ?3 AND key = ?4",
+                    params![it.summary, it.keywords, rid, p.key],
+                )?;
+                tx.execute(
+                    "UPDATE changes_fts SET summary = ?1, keywords = ?2 WHERE rowid = (SELECT id FROM changes WHERE repo_id = ?3 AND key = ?4)",
+                    params![it.summary, it.keywords, rid, p.key],
+                )?;
                 n += 1;
             }
             // Anything Claude skipped gets an empty summary so the loop moves on.
             for p in &batch {
-                tx.execute("UPDATE changes SET summary = COALESCE(summary, '') WHERE id = ?1", [p.id])?;
+                tx.execute(
+                    "UPDATE changes SET summary = COALESCE(summary, '') WHERE repo_id = ?1 AND key = ?2",
+                    params![rid, p.key],
+                )?;
             }
             tx.commit()?;
             done += batch.len();
@@ -104,23 +117,72 @@ pub fn run(conn: &Connection, cfg: &Config, limit: usize, mut progress: impl FnM
 }
 
 fn pending(conn: &Connection, rid: i64, n: usize) -> Result<Vec<Pending>> {
-    let mut st = conn.prepare("SELECT id, key, title, files FROM changes WHERE repo_id = ?1 AND summary IS NULL ORDER BY last_time DESC LIMIT ?2")?;
+    let mut st = conn.prepare(
+        "SELECT ch.id, ch.key, ch.title, ch.files, ch.work_items, r.name FROM changes ch JOIN repos r ON r.id = ch.repo_id
+         WHERE ch.repo_id = ?1 AND ch.summary IS NULL ORDER BY ch.last_time DESC LIMIT ?2",
+    )?;
     let mut sub = conn.prepare("SELECT DISTINCT subject FROM commits WHERE change_id = ?1 ORDER BY time LIMIT 6")?;
-    let rows: Vec<(i64, String, String, String)> = st
-        .query_map(params![rid, n as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, Option<String>>(3)?.unwrap_or_default())))?
+    let mut wi = conn.prepare("SELECT title FROM work_items WHERE repo = ?1 AND id = ?2 AND title <> ''")?;
+    type Row = (i64, String, String, String, String, String);
+    let rows: Vec<Row> = st
+        .query_map(params![rid, n as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                r.get(5)?,
+            ))
+        })?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::new();
-    for (id, key, title, files) in rows {
+    for (id, key, title, files, wis, repo) in rows {
         let subjects = sub.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-        out.push(Pending { id, key, title, subjects, files: files.lines().take(25).map(str::to_string).collect() });
+        let work_items = wis
+            .split_whitespace()
+            .filter_map(|w| wi.query_row(params![repo, w.parse::<i64>().unwrap_or(0)], |r| r.get(0)).ok())
+            .collect();
+        out.push(Pending {
+            key,
+            title,
+            subjects,
+            files: files.lines().take(25).map(str::to_string).collect(),
+            work_items,
+        });
     }
     Ok(out)
 }
 
-fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Result<Vec<Item>> {
+/// Asks for a batch; when the reply is not valid JSON, asks again in halves, down to single
+/// changes, which are skipped if they still fail. A failing CLI (sign-in, network) stops the run.
+fn ask_split(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Result<Vec<Item>> {
+    match ask(bin, model, repo, batch)? {
+        Ok(items) => Ok(items),
+        Err(why) if batch.len() > 1 => {
+            eprintln!("  reply for {} changes was not usable ({why}); asking in halves", batch.len());
+            let (a, b) = batch.split_at(batch.len() / 2);
+            let mut items = ask_split(bin, model, repo, a)?;
+            items.extend(ask_split(bin, model, repo, b)?);
+            Ok(items)
+        }
+        Err(why) => {
+            eprintln!("  skipped {}: {why}", batch[0].key);
+            Ok(vec![])
+        }
+    }
+}
+
+/// Outer error: claude could not be run or reported an error. Inner error: the reply was unusable.
+fn ask(
+    bin: &PathBuf,
+    model: &str,
+    repo: &RepoConfig,
+    batch: &[Pending],
+) -> Result<std::result::Result<Vec<Item>, String>> {
     let changes: Vec<_> = batch
         .iter()
-        .map(|p| json!({ "key": p.key, "title": p.title, "commits": p.subjects, "files": p.files }))
+        .map(|p| json!({ "key": p.key, "title": p.title, "work_items": p.work_items, "commits": p.subjects, "files": p.files }))
         .collect();
     let prompt = format!(
         "You index software changes from the git history of the \"{}\" repository so developers can search them.\n\
@@ -133,13 +195,24 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Resu
         serde_json::to_string_pretty(&changes)?
     );
     let mut c = Command::new(bin);
-    c.args(["-p", "--output-format", "json", "--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
+    c.args([
+        "-p",
+        "--output-format",
+        "json",
+        "--model",
+        model,
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000);
     }
-    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting claude")?;
+    let mut child =
+        c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting claude")?;
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(prompt.as_bytes());
@@ -159,10 +232,10 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Resu
             .unwrap_or_else(|| err.trim().to_string());
         bail!("claude failed: {reason}");
     }
-    let envelope = envelope.context("claude output was not JSON")?;
+    let Some(envelope) = envelope else { return Ok(Err("claude output was not JSON".into())) };
     let text = envelope["result"].as_str().unwrap_or_default();
     let (Some(start), Some(end)) = (text.find('['), text.rfind(']')) else {
-        bail!("claude reply had no JSON array");
+        return Ok(Err("no JSON array in the reply".into()));
     };
-    Ok(serde_json::from_str(&text[start..=end]).context("parsing claude reply")?)
+    Ok(serde_json::from_str(&text[start..=end]).map_err(|e| format!("parsing the reply: {e}")))
 }

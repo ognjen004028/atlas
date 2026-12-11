@@ -34,7 +34,18 @@ main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .chip { font: 12px var(--mono); padding: 2px 8px; border-radius: 10px; border: 1px solid var(--line); white-space: nowrap; }
 .st { font-family: var(--mono); font-size: 12px; }
-.direct { color: var(--ok); } .cp { color: var(--cp); } .partial { color: var(--part); } .missing { color: var(--miss); }
+.direct { color: var(--ok); } .cp { color: var(--cp); } .partial { color: var(--part); } .missing { color: var(--miss); } .na { color: var(--dim); }
+.chip.env { border-style: dashed; font-weight: 600; }
+th.env, .env-key { color: var(--accent); }
+td.cell.env { background: #1f2226; }
+.env-key { font: 600 11px var(--mono); border: 1px dashed currentColor; border-radius: 10px; padding: 0 6px; margin-left: 6px; }
+.badge { font: 11px var(--mono); color: var(--dim); border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px; margin-left: 8px; vertical-align: 2px; }
+.wi { font-size: 13px; color: #b9c0c9; margin-top: 4px; }
+.wi span { color: var(--dim); font: 11px var(--mono); margin-left: 6px; }
+.ports { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.script { font: 12px var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; white-space: pre; overflow: auto; }
+details.variant { margin-top: 14px; color: var(--dim); }
+details.variant summary { cursor: pointer; font-size: 13px; }
 .chip.missing, .chip.partial { border-color: currentColor; }
 .empty { color: var(--dim); margin-top: 24px; }
 

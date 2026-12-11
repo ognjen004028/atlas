@@ -20,7 +20,8 @@ static CONVENTIONAL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^[a-
 static LEADING_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#?\d{4,7}\b[\s:\-]*").unwrap());
 static TRAILING_PR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*\(#\d+\)$").unwrap());
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
-static RELATED_WI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)related work items?:\s*((?:#\d+[,\s]*)+)").unwrap());
+static RELATED_WI_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)related work items?:\s*((?:#\d+[,\s]*)+)").unwrap());
 static HASH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)").unwrap());
 
 /// Commits brought in by one merge, walked from its second parent, above which the merge is
@@ -70,6 +71,8 @@ pub struct IndexStats {
     pub branches_changed: usize,
     pub new_commits: usize,
     pub changes: usize,
+    /// Environments whose ref did not resolve to a commit.
+    pub unresolved_envs: Vec<String>,
 }
 
 pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: bool) -> Result<IndexStats> {
@@ -83,14 +86,22 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
     )?;
     let repo_id: i64 = conn.query_row("SELECT id FROM repos WHERE name = ?1", [&repo.name], |r| r.get(0))?;
 
-    let tracked: Vec<(String, String)> = git::list_refs(&repo.path)?
+    // (name, tip, kind, ref): tracked branches, then environments resolved to a commit.
+    let mut tracked: Vec<(String, String, &str, Option<&str>)> = git::list_refs(&repo.path)?
         .into_iter()
         .filter(|(name, _)| repo.branches.iter().any(|re| re.is_match(name)))
+        .map(|(n, s)| (n, s, "branch", None))
         .collect();
     stats.branches = tracked.len();
+    for e in &repo.environments {
+        match git::resolve(&repo.path, &e.git_ref) {
+            Some(tip) => tracked.push((e.name.clone(), tip, "env", Some(e.git_ref.as_str()))),
+            None => stats.unresolved_envs.push(format!("{} ({})", e.name, e.git_ref)),
+        }
+    }
 
     // Drop branches that are gone or no longer tracked.
-    let tracked_names: HashSet<&str> = tracked.iter().map(|(n, _)| n.as_str()).collect();
+    let tracked_names: HashSet<&str> = tracked.iter().map(|(n, ..)| n.as_str()).collect();
     let existing: Vec<(i64, String)> = {
         let mut st = conn.prepare("SELECT id, name FROM branches WHERE repo_id = ?1")?;
         st.query_map([repo_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
@@ -104,10 +115,11 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
 
     // Refresh reachability for branches whose tip moved.
     let mut all_shas: HashSet<String> = HashSet::new();
-    for (name, tip) in &tracked {
+    for (name, tip, kind, git_ref) in &tracked {
         conn.execute(
-            "INSERT INTO branches(repo_id, name, tip) VALUES(?1, ?2, ?3) ON CONFLICT(repo_id, name) DO UPDATE SET tip = excluded.tip",
-            params![repo_id, name, tip],
+            "INSERT INTO branches(repo_id, name, tip, kind, ref) VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(repo_id, name) DO UPDATE SET tip = excluded.tip, kind = excluded.kind, ref = excluded.ref",
+            params![repo_id, name, tip, kind, git_ref],
         )?;
         let (branch_id, indexed_tip): (i64, Option<String>) = conn.query_row(
             "SELECT id, indexed_tip FROM branches WHERE repo_id = ?1 AND name = ?2",
@@ -170,10 +182,16 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
         tx.commit()?;
     }
 
-    if stats.branches_changed > 0 || stats.new_commits > 0 {
+    let key = repo.rebuild_key();
+    let stored: Option<String> =
+        conn.query_row("SELECT rebuild_key FROM repos WHERE id = ?1", [repo_id], |r| r.get(0))?;
+    if stats.branches_changed > 0 || stats.new_commits > 0 || stored.as_deref() != Some(key.as_str()) {
         stats.changes = rebuild_changes(conn, repo, repo_id)?;
+        conn.execute("UPDATE repos SET rebuild_key = ?1 WHERE id = ?2", params![key, repo_id])?;
     } else {
-        stats.changes = conn.query_row("SELECT COUNT(*) FROM changes WHERE repo_id = ?1", [repo_id], |r| r.get::<_, i64>(0))? as usize;
+        stats.changes = conn
+            .query_row("SELECT COUNT(*) FROM changes WHERE repo_id = ?1", [repo_id], |r| r.get::<_, i64>(0))?
+            as usize;
     }
     Ok(stats)
 }
@@ -188,6 +206,7 @@ struct Row {
     patch_id: Option<String>,
     pr: Option<i64>,
     wis: Vec<i64>,
+    variant: bool,
 }
 
 struct Dsu(Vec<usize>);
@@ -242,11 +261,22 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                 patch_id: r.get(6)?,
                 pr: r.get(7)?,
                 wis: wis.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
+                variant: false,
             })
         })?
         .collect::<Result<_, _>>()?
     };
+    let mut rows = rows;
+    for r in &mut rows {
+        r.variant = repo.is_variant_subject(&r.subject) || repo.is_variant_files(r.files.lines());
+    }
+    let rows = rows;
     let idx: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.sha.as_str(), i)).collect();
+    // Work item titles go into the search text of every change that names them.
+    let wi_titles: HashMap<i64, String> = {
+        let mut st = conn.prepare("SELECT id, title FROM work_items WHERE repo = ?1")?;
+        st.query_map([&repo.name], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+    };
 
     // Commits on the first-parent line of any tracked branch: a merge walk stops there.
     let mainline: HashSet<String> = {
@@ -316,7 +346,10 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                     (SELECT summary FROM enrich_cache WHERE repo = ?9 AND key = ?2),
                     (SELECT keywords FROM enrich_cache WHERE repo = ?9 AND key = ?2))",
         )?;
-        let mut upd_commit = tx.prepare("UPDATE commits SET change_id = ?1, class_id = ?2 WHERE repo_id = ?3 AND sha = ?4")?;
+        let mut upd_commit = tx.prepare(
+            "UPDATE commits SET change_id = ?1, class_id = ?2, variant = ?3 WHERE repo_id = ?4 AND sha = ?5",
+        )?;
+        let mut upd_variant = tx.prepare("UPDATE changes SET variant = 1 WHERE id = ?1")?;
         let mut ins_fts = tx.prepare(
             "INSERT INTO changes_fts(rowid, key, title, keywords, summary, subjects, files) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )?;
@@ -346,13 +379,9 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             } else if let Some(p) = prs.first() {
                 format!("pr:{p}")
             } else {
-                format!("c:{}", &rows[real[0]].sha)
+                format!("c:{}", rows[real[0]].sha)
             };
-            let title_row = real
-                .iter()
-                .copied()
-                .find(|&i| rows[i].pr.is_some())
-                .unwrap_or(real[0]);
+            let title_row = real.iter().copied().find(|&i| rows[i].pr.is_some()).unwrap_or(real[0]);
             let title = PR_RE.replace(rows[title_row].subject.trim(), "").to_string();
             let mut files: Vec<&str> = real.iter().flat_map(|&i| rows[i].files.lines()).collect();
             files.sort_unstable();
@@ -361,6 +390,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             let subjects: Vec<&str> = {
                 let mut s: Vec<&str> = real.iter().map(|&i| rows[i].subject.as_str()).collect();
                 s.dedup();
+                s.extend(wis.iter().filter_map(|w| wi_titles.get(w)).map(String::as_str));
                 s
             };
             let first_time = rows[members[0]].time;
@@ -384,7 +414,10 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             let non_merge: Vec<usize> = real.iter().copied().filter(|&i| rows[i].parents.len() < 2).collect();
             let class_members = if non_merge.is_empty() { real.clone() } else { non_merge };
             let mut cdsu = Dsu::new(class_members.len());
-            link_by(&mut cdsu, class_members.iter().enumerate().filter_map(|(k, &i)| rows[i].patch_id.clone().map(|p| (k, p))));
+            link_by(
+                &mut cdsu,
+                class_members.iter().enumerate().filter_map(|(k, &i)| rows[i].patch_id.clone().map(|p| (k, p))),
+            );
             link_by(
                 &mut cdsu,
                 class_members
@@ -396,13 +429,16 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             let class_of: HashMap<usize, i64> =
                 class_members.iter().enumerate().map(|(k, &i)| (i, cdsu.find(k) as i64)).collect();
             for &i in &members {
-                upd_commit.execute(params![change_id, class_of.get(&i), repo_id, rows[i].sha])?;
+                upd_commit.execute(params![change_id, class_of.get(&i), rows[i].variant, repo_id, rows[i].sha])?;
             }
-            let (summary, keywords): (Option<String>, Option<String>) = tx.query_row(
-                "SELECT summary, keywords FROM changes WHERE id = ?1",
-                [change_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
+            // Variant-only: every part of the work is, or the change itself says so.
+            if class_members.iter().all(|&i| rows[i].variant) || repo.is_variant_subject(&title) {
+                upd_variant.execute([change_id])?;
+            }
+            let (summary, keywords): (Option<String>, Option<String>) =
+                tx.query_row("SELECT summary, keywords FROM changes WHERE id = ?1", [change_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
             ins_fts.execute(params![
                 change_id,
                 key.replace(':', " "),

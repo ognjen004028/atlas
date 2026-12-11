@@ -19,12 +19,42 @@ pub enum Status {
     /// Some parts are on the branch, some are not.
     Partial,
     Missing,
+    /// Missing, and not expected: a variant-only change on the second line of a twin pair.
+    Na,
+}
+
+impl Status {
+    pub fn is_gap(self) -> bool {
+        matches!(self, Status::Missing | Status::Partial)
+    }
 }
 
 #[derive(Serialize, Debug)]
 pub struct Presence {
     pub branch: String,
     pub status: Status,
+    /// "branch" or "env"
+    pub kind: String,
+}
+
+pub struct Branch {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub git_ref: Option<String>,
+    pub tip: Option<String>,
+}
+
+impl Branch {
+    pub fn is_env(&self) -> bool {
+        self.kind == "env"
+    }
+
+    /// Where variant-only changes are not expected: a twin's second line, or an environment
+    /// deployed from one.
+    fn is_base_line(&self, rc: Option<&RepoConfig>) -> bool {
+        rc.is_some_and(|c| c.is_base_line(&self.name) || self.git_ref.as_deref().is_some_and(|r| c.is_base_line(r)))
+    }
 }
 
 fn repo_cfg<'a>(cfg: &'a Config, name: &str) -> Result<&'a RepoConfig> {
@@ -36,51 +66,76 @@ fn repo_id(conn: &Connection, name: &str) -> Result<i64> {
         .with_context(|| format!("repo {name} is not indexed yet"))
 }
 
-pub fn branches(conn: &Connection, repo_id: i64) -> Result<Vec<(i64, String)>> {
-    let mut st = conn.prepare("SELECT id, name FROM branches WHERE repo_id = ?1 ORDER BY name")?;
-    let rows = st.query_map([repo_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+/// Tracked branches by name, then environments in config order.
+pub fn branches(conn: &Connection, cfg: Option<&RepoConfig>, repo_id: i64) -> Result<Vec<Branch>> {
+    let mut st =
+        conn.prepare("SELECT id, name, kind, ref, tip FROM branches WHERE repo_id = ?1 ORDER BY kind = 'env', name")?;
+    let mut rows: Vec<Branch> = st
+        .query_map([repo_id], |r| {
+            Ok(Branch { id: r.get(0)?, name: r.get(1)?, kind: r.get(2)?, git_ref: r.get(3)?, tip: r.get(4)? })
+        })?
+        .collect::<Result<_, _>>()?;
+    if let Some(c) = cfg {
+        let pos = |n: &str| c.environments.iter().position(|e| e.name == n).unwrap_or(usize::MAX);
+        rows.sort_by_key(|b| (b.is_env(), if b.is_env() { pos(&b.name) } else { 0 }));
+    }
     Ok(rows)
+}
+
+fn repo_name(conn: &Connection, repo_id: i64) -> Result<String> {
+    Ok(conn.query_row("SELECT name FROM repos WHERE id = ?1", [repo_id], |r| r.get(0))?)
 }
 
 pub fn repos(conn: &Connection, cfg: &Config) -> Result<Value> {
     let mut out = Vec::new();
     for r in &cfg.repos {
         let id = repo_id(conn, &r.name).ok();
+        let mut envs = Vec::new();
         let (branches, changes, enriched) = match id {
             Some(id) => {
-                let b: Vec<String> = branches(conn, id)?.into_iter().map(|(_, n)| n).collect();
-                let (c, e): (i64, i64) = conn.query_row(
-                    "SELECT COUNT(*), COUNT(summary) FROM changes WHERE repo_id = ?1",
-                    [id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )?;
+                let all = branches(conn, Some(r), id)?;
+                envs = all.iter().filter(|b| b.is_env()).map(|b| json!({ "name": b.name, "ref": b.git_ref })).collect();
+                let b: Vec<String> = all.into_iter().filter(|b| !b.is_env()).map(|b| b.name).collect();
+                let (c, e): (i64, i64) =
+                    conn.query_row("SELECT COUNT(*), COUNT(summary) FROM changes WHERE repo_id = ?1", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
                 (b, c, e)
             }
             None => (vec![], 0, 0),
         };
-        out.push(json!({ "name": r.name, "indexed": id.is_some(), "branches": branches, "changes": changes, "enriched": enriched, "twins": r.twins }));
+        let titles: i64 = conn.query_row("SELECT COUNT(*) FROM work_items WHERE repo = ?1", [&r.name], |x| x.get(0))?;
+        out.push(json!({
+            "name": r.name, "indexed": id.is_some(), "branches": branches, "environments": envs,
+            "changes": changes, "enriched": enriched, "work_item_titles": titles,
+            "twins": r.twins, "variant_label": r.variant_label,
+        }));
     }
     Ok(json!(out))
 }
 
-/// Presence of each change on each tracked branch of its repo.
-pub fn presence(conn: &Connection, change_ids: &[i64]) -> Result<HashMap<i64, Vec<Presence>>> {
+/// Presence of each change on each tracked branch and environment of its repo.
+pub fn presence(conn: &Connection, cfg: &Config, change_ids: &[i64]) -> Result<HashMap<i64, Vec<Presence>>> {
     if change_ids.is_empty() {
         return Ok(HashMap::new());
     }
     let marks = vec!["?"; change_ids.len()].join(",");
-    // (change, class) -> (origin sha, all shas)
-    let mut classes: HashMap<i64, BTreeMap<i64, (String, i64, Vec<String>)>> = HashMap::new();
+    // (change, class) -> (origin sha, time, all shas, variant-only)
+    type Class = (String, i64, Vec<String>, bool);
+    let mut classes: HashMap<i64, BTreeMap<i64, Class>> = HashMap::new();
     let mut repo_of: HashMap<i64, i64> = HashMap::new();
     {
         let mut st = conn.prepare(&format!(
-            "SELECT change_id, class_id, sha, time, repo_id FROM commits WHERE change_id IN ({marks}) AND class_id IS NOT NULL"
+            "SELECT change_id, class_id, sha, time, repo_id, variant FROM commits WHERE change_id IN ({marks}) AND class_id IS NOT NULL"
         ))?;
         let mut rows = st.query(params_from_iter(change_ids))?;
         while let Some(r) = rows.next()? {
-            let (cid, class, sha, time, rid): (i64, i64, String, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+            let (cid, class, sha, time, rid): (i64, i64, String, i64, i64) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
             repo_of.insert(cid, rid);
-            let e = classes.entry(cid).or_default().entry(class).or_insert_with(|| (sha.clone(), time, vec![]));
+            let v: bool = r.get(5)?;
+            let e = classes.entry(cid).or_default().entry(class).or_insert_with(|| (sha.clone(), time, vec![], false));
+            e.3 |= v;
             if time < e.1 {
                 e.0 = sha.clone();
                 e.1 = time;
@@ -102,34 +157,48 @@ pub fn presence(conn: &Connection, change_ids: &[i64]) -> Result<HashMap<i64, Ve
             on.entry(r.get(0)?).or_default().insert(r.get(1)?);
         }
     }
-    let mut branch_cache: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    let variant: HashSet<i64> = {
+        let mut st = conn.prepare(&format!("SELECT id FROM changes WHERE id IN ({marks}) AND variant = 1"))?;
+        st.query_map(params_from_iter(change_ids), |r| r.get(0))?.collect::<Result<_, _>>()?
+    };
+    let mut branch_cache: HashMap<i64, (Vec<Branch>, Option<&RepoConfig>)> = HashMap::new();
     let mut out = HashMap::new();
     for (&cid, cls) in &classes {
         let rid = repo_of[&cid];
-        if !branch_cache.contains_key(&rid) {
-            branch_cache.insert(rid, branches(conn, rid)?);
+        if let std::collections::hash_map::Entry::Vacant(e) = branch_cache.entry(rid) {
+            let rc = repo_cfg(cfg, &repo_name(conn, rid)?).ok();
+            e.insert((branches(conn, rc, rid)?, rc));
         }
+        let (bl, rc) = &branch_cache[&rid];
         let mut list = Vec::new();
-        for (bid, bname) in &branch_cache[&rid] {
-            let (mut direct, mut copied) = (0, 0);
-            for (origin, _, shas) in cls.values() {
+        for b in bl {
+            let bid = &b.id;
+            let base = b.is_base_line(*rc);
+            let (mut direct, mut copied, mut total) = (0, 0, 0);
+            for (origin, _, shas, v) in cls.values() {
                 if on.get(origin).is_some_and(|s| s.contains(bid)) {
                     direct += 1;
                 } else if shas.iter().any(|s| on.get(s).is_some_and(|b| b.contains(bid))) {
                     copied += 1;
+                } else if base && *v {
+                    continue; // a variant-only part the base line is not meant to have
                 }
+                total += 1;
             }
-            let total = cls.len();
-            let status = if direct == total {
+            let status = if total == 0 {
+                Status::Na
+            } else if direct == total {
                 Status::Direct
             } else if direct + copied == total {
                 Status::Cp
             } else if direct + copied > 0 {
                 Status::Partial
+            } else if variant.contains(&cid) && b.is_base_line(*rc) {
+                Status::Na
             } else {
                 Status::Missing
             };
-            list.push(Presence { branch: bname.clone(), status });
+            list.push(Presence { branch: b.name.clone(), status, kind: b.kind.clone() });
         }
         out.insert(cid, list);
     }
@@ -159,12 +228,14 @@ fn card(conn: &Connection, cfg: &Config, ids: &[i64]) -> Result<Vec<Value>> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    let pres = presence(conn, ids)?;
+    let pres = presence(conn, cfg, ids)?;
     let marks = vec!["?"; ids.len()].join(",");
     let mut st = conn.prepare(&format!(
-        "SELECT ch.id, r.name, ch.key, ch.title, ch.work_items, ch.prs, ch.first_time, ch.last_time, ch.files, ch.summary, ch.keywords
+        "SELECT ch.id, r.name, ch.key, ch.title, ch.work_items, ch.prs, ch.first_time, ch.last_time, ch.files, ch.summary, ch.keywords, ch.variant
          FROM changes ch JOIN repos r ON r.id = ch.repo_id WHERE ch.id IN ({marks})"
     ))?;
+    let mut wi_st =
+        conn.prepare("SELECT title, type, state FROM work_items WHERE repo = ?1 AND id = ?2 AND title <> ''")?;
     let mut by_id: HashMap<i64, Value> = HashMap::new();
     let mut rows = st.query(params_from_iter(ids))?;
     while let Some(r) = rows.next()? {
@@ -174,12 +245,22 @@ fn card(conn: &Connection, cfg: &Config, ids: &[i64]) -> Result<Vec<Value>> {
         let files: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
         let file_list: Vec<&str> = files.lines().collect();
         let rc = repo_cfg(cfg, &repo).ok();
-        let wis: Vec<String> = r.get::<_, Option<String>>(4)?.unwrap_or_default().split_whitespace().map(str::to_string).collect();
-        let prs: Vec<String> = r.get::<_, Option<String>>(5)?.unwrap_or_default().split_whitespace().map(str::to_string).collect();
-        let wi_links: Vec<Value> = wis
-            .iter()
-            .map(|w| json!({ "id": w, "url": rc.and_then(|c| c.work_item_url.as_deref()).map(|t| fill(t, &[("id", w)])) }))
-            .collect();
+        let wis: Vec<String> =
+            r.get::<_, Option<String>>(4)?.unwrap_or_default().split_whitespace().map(str::to_string).collect();
+        let prs: Vec<String> =
+            r.get::<_, Option<String>>(5)?.unwrap_or_default().split_whitespace().map(str::to_string).collect();
+        let mut wi_links: Vec<Value> = Vec::new();
+        for w in &wis {
+            let info: Option<(String, Option<String>, Option<String>)> = wi_st
+                .query_row(params![repo, w.parse::<i64>().unwrap_or(0)], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?)))
+                .ok();
+            let (title, kind, state) = info.map_or((None, None, None), |(t, k, s)| (Some(t), k, s));
+            wi_links.push(json!({
+                "id": w, "url": rc.and_then(|c| c.work_item_url.as_deref()).map(|t| fill(t, &[("id", w)])),
+                "title": title, "type": kind, "state": state,
+            }));
+        }
+        let variant: bool = r.get(11)?;
         let pr_links: Vec<Value> = prs
             .iter()
             .map(|p| json!({ "id": p, "url": rc.and_then(|c| c.pr_url.as_deref()).map(|t| fill(t, &[("id", p)])) }))
@@ -194,6 +275,7 @@ fn card(conn: &Connection, cfg: &Config, ids: &[i64]) -> Result<Vec<Value>> {
                 "files": file_list.iter().take(40).collect::<Vec<_>>(), "file_count": file_list.len(),
                 "summary": r.get::<_, Option<String>>(9)?, "keywords": r.get::<_, Option<String>>(10)?,
                 "presence": presence,
+                "variant": variant, "variant_label": if variant { rc.map(|c| c.variant_label.as_str()) } else { None },
             }),
         );
     }
@@ -283,29 +365,48 @@ pub fn change(conn: &Connection, cfg: &Config, id: i64) -> Result<Value> {
         })?
         .collect::<Result<_, _>>()?;
     c["commits"] = json!(commits);
-    if let Some(t) = &cfg.porter_url {
-        let key = c["key"].as_str().unwrap_or_default().to_string();
-        let shas: Vec<String> = commits.iter().filter(|x| x["class"].is_number()).filter_map(|x| x["sha"].as_str().map(str::to_string)).collect();
-        let ports: Vec<Value> = c["presence"]
-            .as_array()
-            .map(|p| {
-                p.iter()
-                    .filter(|x| x["status"] == "missing" || x["status"] == "partial")
-                    .map(|x| {
-                        let b = x["branch"].as_str().unwrap_or_default();
-                        json!({ "branch": b, "url": fill(t, &[("repo", &repo), ("key", &key), ("branch", b), ("shas", &shas.join(","))]) })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        c["port"] = json!(ports);
+    // A cherry-pick plan for every tracked branch that lacks some of the change.
+    let gaps: Vec<String> = c["presence"]
+        .as_array()
+        .map(|p| {
+            p.iter()
+                .filter(|x| x["kind"] == "branch" && (x["status"] == "missing" || x["status"] == "partial"))
+                .filter_map(|x| x["branch"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut ports = Vec::new();
+    for b in gaps {
+        let mut plan = port_plan(conn, cfg, id, &b)?;
+        if let Some(t) = &cfg.porter_url {
+            let shas: Vec<&str> = plan["commits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| x["skip"] != true)
+                .filter_map(|x| x["sha"].as_str())
+                .collect();
+            let key = c["key"].as_str().unwrap_or_default();
+            plan["url"] = json!(fill(t, &[("repo", &repo), ("key", key), ("branch", &b), ("shas", &shas.join(","))]));
+        }
+        ports.push(plan);
     }
+    c["port"] = json!(ports);
     Ok(c)
 }
 
-pub fn matrix(conn: &Connection, cfg: &Config, repo: &str, missing_only: bool, q: Option<&str>, limit: usize) -> Result<Value> {
+pub fn matrix(
+    conn: &Connection,
+    cfg: &Config,
+    repo: &str,
+    missing_only: bool,
+    q: Option<&str>,
+    limit: usize,
+) -> Result<Value> {
     let rid = repo_id(conn, repo)?;
-    let bnames: Vec<String> = branches(conn, rid)?.into_iter().map(|(_, n)| n).collect();
+    let bl = branches(conn, repo_cfg(cfg, repo).ok(), rid)?;
+    let bnames: Vec<String> = bl.iter().map(|b| b.name.clone()).collect();
+    let kinds: Vec<&str> = bl.iter().map(|b| b.kind.as_str()).collect();
     let ids: Vec<i64> = match q.and_then(fts_query) {
         Some(m) => {
             let mut st = conn.prepare(
@@ -315,15 +416,16 @@ pub fn matrix(conn: &Connection, cfg: &Config, repo: &str, missing_only: bool, q
             st.query_map(params![m, rid], |r| r.get(0))?.collect::<Result<_, _>>()?
         }
         None => {
-            let mut st = conn.prepare("SELECT id FROM changes WHERE repo_id = ?1 ORDER BY last_time DESC LIMIT 5000")?;
+            let mut st =
+                conn.prepare("SELECT id FROM changes WHERE repo_id = ?1 ORDER BY last_time DESC LIMIT 5000")?;
             st.query_map([rid], |r| r.get(0))?.collect::<Result<_, _>>()?
         }
     };
-    let pres = presence(conn, &ids)?;
+    let pres = presence(conn, cfg, &ids)?;
     let mut keep = Vec::new();
     for id in ids {
         let p = pres.get(&id);
-        let any_gap = p.is_some_and(|v| v.iter().any(|x| matches!(x.status, Status::Missing | Status::Partial)));
+        let any_gap = p.is_some_and(|v| v.iter().any(|x| x.kind == "branch" && x.status.is_gap()));
         if !missing_only || any_gap {
             keep.push(id);
         }
@@ -332,32 +434,36 @@ pub fn matrix(conn: &Connection, cfg: &Config, repo: &str, missing_only: bool, q
         }
     }
     let mut rows = Vec::new();
-    let mut st = conn.prepare("SELECT key, title, last_time FROM changes WHERE id = ?1")?;
+    let mut st = conn.prepare("SELECT key, title, last_time, variant FROM changes WHERE id = ?1")?;
     for id in keep {
-        let (key, title, last): (String, String, i64) = st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let cells: Vec<Value> = pres
-            .get(&id)
-            .map(|p| p.iter().map(|x| json!(x.status)).collect())
-            .unwrap_or_default();
-        rows.push(json!({ "id": id, "key": key, "title": title, "last_time": last, "cells": cells }));
+        let (key, title, last, variant): (String, String, i64, bool) =
+            st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let cells: Vec<Value> = pres.get(&id).map(|p| p.iter().map(|x| json!(x.status)).collect()).unwrap_or_default();
+        rows.push(
+            json!({ "id": id, "key": key, "title": title, "last_time": last, "variant": variant, "cells": cells }),
+        );
     }
-    let _ = cfg;
-    Ok(json!({ "branches": bnames, "rows": rows }))
+    Ok(json!({ "branches": bnames, "kinds": kinds, "rows": rows }))
 }
 
 /// What is on the first-parent line of `source` and missing on `destination`, oldest first,
 /// the way a manual first-parent sync lists it: a commit counts as already there when the destination has a
-/// commit with the same patch-id or the same subject.
+/// commit with the same patch-id or the same subject. Either side may be an environment. When
+/// the destination is the second line of a twin pair, variant-only commits are listed apart.
 pub fn compare(conn: &Connection, cfg: &Config, repo: &str, source: &str, destination: &str) -> Result<Value> {
     let rc = repo_cfg(cfg, repo)?;
     let rid = repo_id(conn, repo)?;
-    let bid = |name: &str| -> Result<i64> {
-        conn.query_row("SELECT id FROM branches WHERE repo_id = ?1 AND name = ?2", params![rid, name], |r| r.get(0))
-            .with_context(|| format!("{name} is not a tracked branch of {repo}"))
+    let bl = branches(conn, Some(rc), rid)?;
+    let find = |name: &str| -> Result<&Branch> {
+        bl.iter()
+            .find(|b| b.name == name)
+            .with_context(|| format!("{name} is not a tracked branch or environment of {repo}"))
     };
-    let dest_id = bid(destination)?;
-    bid(source)?;
-    let gap = git::first_parent_gap(&rc.path, source, destination, &cfg.since)?;
+    let (src, dst) = (find(source)?, find(destination)?);
+    let dest_id = dst.id;
+    let rev = |b: &Branch| b.tip.clone().unwrap_or_else(|| b.name.clone());
+    let gap = git::first_parent_gap(&rc.path, &rev(src), &rev(dst), &cfg.since)?;
+    let skip_variant = dst.is_base_line(Some(rc));
 
     let (dest_pids, dest_subjects): (HashSet<String>, HashSet<String>) = {
         let mut st = conn.prepare(
@@ -379,9 +485,11 @@ pub fn compare(conn: &Connection, cfg: &Config, repo: &str, source: &str, destin
     };
 
     let mut missing = Vec::new();
+    let mut variant_only = Vec::new();
     let mut already = 0usize;
     let mut st = conn.prepare(
-        "SELECT c.parents, c.subject, c.time, c.patch_id, c.norm_subject, ch.id, ch.key, ch.title
+        "SELECT c.parents, c.subject, c.time, c.patch_id, c.norm_subject, ch.id, ch.key, ch.title,
+                c.variant OR COALESCE(ch.variant, 0)
          FROM commits c LEFT JOIN changes ch ON ch.id = c.change_id WHERE c.repo_id = ?1 AND c.sha = ?2",
     )?;
     for sha in gap {
@@ -395,23 +503,216 @@ pub fn compare(conn: &Connection, cfg: &Config, repo: &str, source: &str, destin
                 r.get::<_, Option<i64>>(5)?,
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, bool>(8)?,
             ))
         });
-        let Ok((parents, subject, time, pid, norm, cid, key, title)) = row else { continue };
+        let Ok((parents, subject, time, pid, norm, cid, key, title, variant)) = row else { continue };
         let merge = parents.split_whitespace().count() > 1;
         let norm = if norm.is_empty() { normalize_subject(&subject) } else { norm };
-        let present = pid.as_ref().is_some_and(|p| dest_pids.contains(p)) || (norm.len() >= 12 && dest_subjects.contains(&norm));
+        let present =
+            pid.as_ref().is_some_and(|p| dest_pids.contains(p)) || (norm.len() >= 12 && dest_subjects.contains(&norm));
         if present {
             already += 1;
             continue;
         }
-        missing.push(json!({
+        let row = json!({
             "sha": sha, "subject": subject, "time": time, "merge": merge,
-            "cherry_pick": if merge { format!("git cherry-pick -m 1 {}", &sha[..10]) } else { format!("git cherry-pick {}", &sha[..10]) },
+            "cherry_pick": cherry_pick(&sha, merge),
             "change": cid.map(|id| json!({ "id": id, "key": key, "title": title })),
-        }));
+        });
+        if skip_variant && variant {
+            variant_only.push(row);
+        } else {
+            missing.push(row);
+        }
     }
-    Ok(json!({ "repo": repo, "source": source, "destination": destination, "missing": missing, "already_there": already }))
+    Ok(json!({
+        "repo": repo, "source": source, "destination": destination, "missing": missing,
+        "variant_only": variant_only, "variant_label": rc.variant_label, "already_there": already,
+    }))
+}
+
+fn cherry_pick(sha: &str, merge: bool) -> String {
+    let short = &sha[..sha.len().min(10)];
+    if merge { format!("git cherry-pick -m 1 {short}") } else { format!("git cherry-pick {short}") }
+}
+
+/// Branch-name-safe text: letters, digits, '.', '_' and '-'.
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            out.push(ch);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// The commits to cherry-pick, oldest first, to bring a change onto `branch`, and a script
+/// that does it on a new local branch. When nothing of the change is there yet and it came in
+/// through pull request merges, the PR merges on the first-parent line of one source branch
+/// that has the whole change are picked with -m 1 (as a manual first-parent sync does; one
+/// source, so a fix merged into several lines by several PRs is not applied twice). Otherwise
+/// each missing part is picked on its own. Variant-only commits are commented out when
+/// `branch` is the second line of a twin pair.
+pub fn port_plan(conn: &Connection, cfg: &Config, change_id: i64, branch: &str) -> Result<Value> {
+    let (rid, key, title, change_variant): (i64, String, String, bool) = conn
+        .query_row("SELECT repo_id, key, title, variant FROM changes WHERE id = ?1", [change_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .with_context(|| format!("no change {change_id}"))?;
+    let repo = repo_name(conn, rid)?;
+    let rc = repo_cfg(cfg, &repo).ok();
+    let bl = branches(conn, rc, rid)?;
+    let b = bl
+        .iter()
+        .find(|b| b.name == branch && !b.is_env())
+        .with_context(|| format!("{branch} is not a tracked branch of {repo}"))?;
+    let skip_variant = b.is_base_line(rc);
+
+    struct C {
+        sha: String,
+        subject: String,
+        time: i64,
+        merge: bool,
+        pr: Option<i64>,
+        class: Option<i64>,
+        variant: bool,
+        on_branch: bool,
+        /// Tracked branches it is on, and those where it is on the first-parent line.
+        on: HashSet<i64>,
+        fp: HashSet<i64>,
+    }
+    let mut st = conn.prepare(
+        "SELECT c.sha, c.subject, c.time, c.parents, c.pr, c.class_id, c.variant
+         FROM commits c WHERE c.change_id = ?1 ORDER BY c.time",
+    )?;
+    let mut commits: Vec<C> = st
+        .query_map(params![change_id], |r| {
+            Ok(C {
+                sha: r.get(0)?,
+                subject: r.get(1)?,
+                time: r.get(2)?,
+                merge: r.get::<_, String>(3)?.split_whitespace().count() > 1,
+                pr: r.get(4)?,
+                class: r.get(5)?,
+                variant: r.get(6)?,
+                on_branch: false,
+                on: HashSet::new(),
+                fp: HashSet::new(),
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    let branch_ids: HashSet<i64> = bl.iter().filter(|x| !x.is_env()).map(|x| x.id).collect();
+    let mut on_st = conn.prepare("SELECT branch_id, fp FROM branch_commits WHERE sha = ?1")?;
+    for c in &mut commits {
+        for (bid, fp) in on_st.query_map([&c.sha], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)))?.flatten() {
+            if branch_ids.contains(&bid) {
+                c.on.insert(bid);
+                if fp {
+                    c.fp.insert(bid);
+                }
+            }
+        }
+        c.on_branch = c.on.contains(&b.id);
+    }
+
+    // class -> (earliest member, any member on the branch)
+    let mut classes: BTreeMap<i64, (usize, bool)> = BTreeMap::new();
+    for (i, c) in commits.iter().enumerate() {
+        if let Some(k) = c.class {
+            let e = classes.entry(k).or_insert((i, false));
+            e.1 |= c.on_branch;
+        }
+    }
+    let missing: Vec<usize> = classes.values().filter(|(_, on)| !on).map(|(i, _)| *i).collect();
+    let none_there = !missing.is_empty() && missing.len() == classes.len();
+    let mut picks: Vec<usize> = Vec::new();
+    // On a base line a PR merge would also bring a variant-only part: pick parts one by one.
+    let any_variant_part = commits.iter().any(|c| c.class.is_some() && c.variant);
+    if none_there && !(skip_variant && any_variant_part) {
+        // Source lines: every part of the change is on them. Take the one whose PR merges came
+        // first (the line the work was done on).
+        let has_all =
+            |src: i64| classes.keys().all(|k| commits.iter().any(|c| c.class == Some(*k) && c.on.contains(&src)));
+        let mut best: Option<(i64, Vec<usize>)> = None;
+        for &src in branch_ids.iter().filter(|&&x| x != b.id) {
+            if !has_all(src) {
+                continue;
+            }
+            let merges: Vec<usize> = commits
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.merge && c.pr.is_some() && c.class.is_none() && c.fp.contains(&src))
+                .map(|(i, _)| i)
+                .collect();
+            let Some(first) = merges.iter().map(|&i| commits[i].time).min() else { continue };
+            let better = match &best {
+                None => true,
+                Some((s, m)) => {
+                    let bf = m.iter().map(|&i| commits[i].time).min().unwrap_or(i64::MAX);
+                    (first, src) < (bf, *s)
+                }
+            };
+            if better {
+                best = Some((src, merges));
+            }
+        }
+        if let Some((_, m)) = best {
+            // What the merges bring in (second-parent side); parts they do not bring, such as a
+            // follow-up pushed straight onto the line, are picked on their own.
+            let mut brought: HashSet<String> = HashSet::new();
+            if let Some(rc) = rc {
+                for &i in &m {
+                    let sha = &commits[i].sha;
+                    brought.extend(git::rev_list(&rc.path, &format!("{sha}^1..{sha}"), "1970-01-02")?);
+                }
+            }
+            let left: Vec<usize> = classes
+                .iter()
+                .filter(|(k, _)| !commits.iter().any(|c| c.class == Some(**k) && brought.contains(&c.sha)))
+                .map(|(_, (i, _))| *i)
+                .collect();
+            picks = m;
+            picks.extend(left);
+        }
+    }
+    if picks.is_empty() {
+        picks = missing;
+    }
+    picks.sort_by_key(|&i| commits[i].time);
+
+    let local = format!(
+        "port/{}-to-{}",
+        slug(&key.chars().take(20).collect::<String>()),
+        slug(branch.rsplit('/').next().unwrap_or(branch))
+    );
+    let mut script = vec![format!("git switch -c {local} {branch}")];
+    let mut list = Vec::new();
+    for &i in &picks {
+        let c = &commits[i];
+        let skip = skip_variant && (c.variant || (change_variant && c.class.is_none()));
+        let cmd = cherry_pick(&c.sha, c.merge);
+        script.push(if skip {
+            format!("# skip ({}): {cmd}", rc.map_or("variant only", |r| r.variant_label.as_str()))
+        } else {
+            cmd
+        });
+        list.push(json!({ "sha": c.sha, "subject": c.subject, "time": c.time, "merge": c.merge, "skip": skip }));
+    }
+    Ok(json!({
+        "change": { "id": change_id, "key": key, "title": title }, "repo": repo, "branch": branch,
+        "local_branch": local, "commits": list, "script": script.join("\n"),
+    }))
+}
+
+/// Port plan for the best match of `q` (work item, PR, sha or text).
+pub fn port(conn: &Connection, cfg: &Config, q: &str, branch: &str, repo: Option<&str>) -> Result<Value> {
+    let hits = where_is(conn, cfg, q, repo)?;
+    let id = hits.get(0).and_then(|c| c["id"].as_i64()).with_context(|| format!("no change matches {q}"))?;
+    port_plan(conn, cfg, id, branch)
 }
 
 pub fn where_is(conn: &Connection, cfg: &Config, q: &str, repo: Option<&str>) -> Result<Value> {

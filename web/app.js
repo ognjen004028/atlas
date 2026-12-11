@@ -1,6 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const MARK = { direct: '✓', cp: '✓cp', partial: '◐', missing: '✗' };
+const MARK = { direct: '✓', cp: '✓cp', partial: '◐', missing: '✗', na: '–' };
+const WORD = { direct: 'on it', cp: 'copied', partial: 'partly', missing: 'missing', na: 'not expected (variant only)' };
 const date = (t) => (t ? new Date(t * 1000).toISOString().slice(0, 10) : '');
 let repos = [];
 
@@ -17,15 +18,28 @@ function shortBranch(b) {
 
 function chips(presence) {
   return `<div class="chips">${presence
-    .map((p) => `<span class="chip ${p.status}" title="${esc(p.branch)}: ${p.status}">${MARK[p.status]} ${esc(shortBranch(p.branch))}</span>`)
+    .map((p) => {
+      const env = p.kind === 'env';
+      const name = env ? p.branch : shortBranch(p.branch);
+      return `<span class="chip ${p.status}${env ? ' env' : ''}" title="${esc(p.branch)}${env ? ' (environment)' : ''}: ${WORD[p.status]}">${MARK[p.status]} ${esc(name)}</span>`;
+    })
     .join('')}</div>`;
+}
+
+const badge = (c) => (c.variant ? ` <span class="badge" title="Not expected on the second line of a twin pair">${esc(c.variant_label || 'variant only')}</span>` : '');
+
+function wiLine(w) {
+  if (!w.title) return '';
+  const info = [w.type, w.state].filter(Boolean).join(' · ');
+  return `<div class="wi">#${esc(w.id)} ${esc(w.title)}${info ? ` <span>${esc(info)}</span>` : ''}</div>`;
 }
 
 function card(c) {
   const ids = [...c.work_items.map((w) => '#' + w.id), ...c.prs.map((p) => 'PR ' + p.id)].join(' · ');
   return `<div class="card" data-id="${c.id}">
-    <h3>${esc(c.title)}</h3>
+    <h3>${esc(c.title)}${badge(c)}</h3>
     <div class="meta">${esc(c.repo)} · ${esc(ids || c.key)} · ${date(c.last_time)} · ${c.file_count} files</div>
+    ${c.work_items.map(wiLine).join('')}
     ${c.summary ? `<p class="summary">${esc(c.summary)}</p>` : ''}
     ${chips(c.presence)}
   </div>`;
@@ -68,14 +82,18 @@ async function openChange(id) {
     ...c.work_items.map((w) => (w.url ? `<a href="${esc(w.url)}" target="_blank">#${esc(w.id)}</a>` : '#' + esc(w.id))),
     ...c.prs.map((p) => (p.url ? `<a href="${esc(p.url)}" target="_blank">PR ${esc(p.id)}</a>` : 'PR ' + esc(p.id))),
   ].join(' · ');
-  const ports = (c.port || []).map((p) => `<a class="port" href="${esc(p.url)}" target="_blank">Port → ${esc(shortBranch(p.branch))}</a>`).join(' &nbsp; ');
+  portPlans = c.port || [];
+  const ports = portPlans
+    .map((p, i) => `<button class="port" data-port="${i}" title="${p.commits.length} commit(s) to cherry-pick">Port → ${esc(shortBranch(p.branch))}</button>`)
+    .join(' ');
   $('#detail-body').innerHTML = `
-    <h2>${esc(c.title)}</h2>
+    <h2>${esc(c.title)}${badge(c)}</h2>
     <div class="meta" style="color:var(--dim);font:12px var(--mono)">${esc(c.repo)} · ${esc(c.key)} ${links ? '· ' + links : ''}</div>
+    ${c.work_items.map(wiLine).join('')}
     ${c.summary ? `<p>${esc(c.summary)}</p>` : ''}
     ${c.keywords ? `<p style="color:var(--dim);font-size:12px">${esc(c.keywords)}</p>` : ''}
     <h4>Branches</h4>${chips(c.presence)}
-    ${ports ? `<p>${ports}</p>` : ''}
+    ${ports ? `<div class="ports">${ports}</div><div id="port-plan"></div>` : ''}
     <h4>Commits</h4>
     ${c.commits
       .map(
@@ -88,6 +106,23 @@ async function openChange(id) {
       .join('')}
     <h4>Files (${c.file_count})</h4><div class="files">${c.files.map(esc).join('\n')}</div>`;
   $('#detail').hidden = false;
+}
+let portPlans = [];
+$('#detail-body').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-port]');
+  if (b) return showPort(portPlans[+b.dataset.port]);
+  const copy = e.target.closest('#btn-copy-port');
+  if (copy) navigator.clipboard.writeText(copy.dataset.script).then(() => (copy.textContent = 'Copied'));
+});
+function showPort(p) {
+  const skipped = p.commits.filter((x) => x.skip).length;
+  $('#port-plan').innerHTML = `
+    <p class="hint">${p.commits.length - skipped} commit(s) onto ${esc(p.branch)}, oldest first, on a new local branch. Nothing is pushed.${
+      skipped ? ` ${skipped} variant-only commit(s) are commented out.` : ''
+    }</p>
+    <pre class="script">${esc(p.script)}</pre>
+    <button id="btn-copy-port" data-script="${esc(p.script)}">Copy script</button>
+    ${p.url ? ` <a class="port" href="${esc(p.url)}" target="_blank">Open in porter</a>` : ''}`;
 }
 $('#close').addEventListener('click', () => ($('#detail').hidden = true));
 document.addEventListener('keydown', (e) => e.key === 'Escape' && ($('#detail').hidden = true));
@@ -104,12 +139,13 @@ async function loadMatrix() {
   if (!repo) return;
   try {
     const m = await api(`/api/matrix?repo=${encodeURIComponent(repo)}&missing=${$('#missing').checked}&q=${encodeURIComponent($('#mq').value)}`);
+    const env = (i) => m.kinds && m.kinds[i] === 'env';
     $('#matrix').innerHTML = `<table><thead><tr><th>change</th><th>title</th>${m.branches
-      .map((b) => `<th title="${esc(b)}">${esc(shortBranch(b))}</th>`)
+      .map((b, i) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}">${esc(env(i) ? b : shortBranch(b))}</th>`)
       .join('')}</tr></thead><tbody>${m.rows
       .map(
         (r) => `<tr data-id="${r.id}"><td class="key">${esc(r.key)}</td><td class="title" title="${esc(r.title)}">${esc(r.title)}</td>${r.cells
-          .map((s) => `<td class="cell ${s}">${MARK[s]}</td>`)
+          .map((s, i) => `<td class="cell ${s}${env(i) ? ' env' : ''}" title="${WORD[s]}">${MARK[s]}</td>`)
           .join('')}</tr>`,
       )
       .join('')}</tbody></table>`;
@@ -131,17 +167,18 @@ $('#btn-compare').addEventListener('click', async () => {
     const r = await api(`/api/compare?repo=${encodeURIComponent(repo)}&source=${encodeURIComponent($('#src').value)}&destination=${encodeURIComponent($('#dst').value)}`);
     lastPicks = r.missing.map((m) => m.cherry_pick);
     $('#btn-copy').hidden = !lastPicks.length;
-    $('#compare').innerHTML =
-      `<p class="hint">${r.missing.length} missing · ${r.already_there} already there under another SHA</p>` +
-      r.missing
-        .map(
-          (m) => `<div class="commit">
+    const row = (m) => `<div class="commit">
             <code>${m.sha.slice(0, 10)}</code>
             <span class="sub">${esc(m.subject)}${m.merge ? ' <span class="st">(merge)</span>' : ''}</span>
             <span class="br">${date(m.time)}${m.change ? ` · <a href="#" data-id="${m.change.id}">${esc(m.change.key)}</a>` : ''} · <span class="pick">${esc(m.cherry_pick)}</span></span>
-          </div>`,
-        )
-        .join('');
+          </div>`;
+    const v = r.variant_only || [];
+    $('#compare').innerHTML =
+      `<p class="hint">${r.missing.length} missing · ${r.already_there} already there under another SHA${
+        v.length ? ` · ${v.length} ${esc(r.variant_label)}, not to be ported` : ''
+      }</p>` +
+      r.missing.map(row).join('') +
+      (v.length ? `<details class="variant"><summary>${v.length} ${esc(r.variant_label)} (left out of the cherry-picks)</summary>${v.map(row).join('')}</details>` : '');
   } catch (e) {
     $('#compare').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
@@ -167,7 +204,10 @@ async function loadRepos() {
 function fillBranches() {
   const r = repos.find((x) => x.name === $('#repo').value) || repos[0];
   if (!r) return;
-  const opts = r.branches.map((b) => `<option>${esc(b)}</option>`).join('');
+  const envs = r.environments || [];
+  const opts =
+    r.branches.map((b) => `<option>${esc(b)}</option>`).join('') +
+    (envs.length ? `<optgroup label="Environments">${envs.map((e) => `<option value="${esc(e.name)}">${esc(e.name)} (${esc(e.ref)})</option>`).join('')}</optgroup>` : '');
   const [s, d] = [$('#src').value, $('#dst').value];
   $('#src').innerHTML = opts;
   $('#dst').innerHTML = opts;
@@ -204,6 +244,22 @@ async function pollJob() {
 $('#btn-index').addEventListener('click', async () => {
   await api('/api/index?fetch=true', { method: 'POST' });
   pollJob();
+});
+$('#btn-import').addEventListener('click', () => $('#csv').click());
+$('#csv').addEventListener('change', async () => {
+  const file = $('#csv').files[0];
+  if (!file) return;
+  const repo = $('#repo').value || (repos[0] && repos[0].name);
+  const box = $('#job');
+  box.hidden = false;
+  try {
+    const r = await api(`/api/import?repo=${encodeURIComponent(repo)}`, { method: 'POST', body: await file.text() });
+    box.textContent = `${r.imported} work item titles imported into ${repo}`;
+  } catch (e) {
+    box.textContent = `import failed: ${e.message}`;
+  }
+  $('#csv').value = '';
+  runSearch();
 });
 $('#btn-enrich').addEventListener('click', async () => {
   await api('/api/enrich?limit=200', { method: 'POST' });

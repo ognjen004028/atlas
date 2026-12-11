@@ -21,7 +21,7 @@ fn tools() -> Value {
         },
         {
             "name": "where_is",
-            "description": "Which tracked branches have a change: give a work item id, PR number, commit sha prefix, or text. Status per branch is direct, cp (copied by cherry-pick or replay), partial or missing.",
+            "description": "Which tracked branches and environments have a change: give a work item id, PR number, commit sha prefix, or text. Status per branch is direct, cp (copied by cherry-pick or replay), partial, missing, or na (a variant-only change, for example auth, that the second line of a twin pair is not meant to have).",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string" },
                 "repo": { "type": "string" }
@@ -29,7 +29,7 @@ fn tools() -> Value {
         },
         {
             "name": "compare_branches",
-            "description": "First-parent commits of source that are missing on destination, oldest first, with the git cherry-pick command for each (-m 1 for merges). A commit counts as present when destination has one with the same patch-id or subject.",
+            "description": "First-parent commits of source that are missing on destination, oldest first, with the git cherry-pick command for each (-m 1 for merges). A commit counts as present when destination has one with the same patch-id or subject. Either side can be an environment. When destination is the second line of a twin pair, variant-only commits are listed apart under variant_only and should not be ported.",
             "inputSchema": { "type": "object", "properties": {
                 "repo": { "type": "string" },
                 "source": { "type": "string", "description": "Tracked branch, e.g. origin/release/release-5" },
@@ -37,8 +37,17 @@ fn tools() -> Value {
             }, "required": ["repo", "source", "destination"] }
         },
         {
+            "name": "port_change",
+            "description": "Plan to bring one change onto a tracked branch: the commits to cherry-pick, oldest first, and a script that creates a local branch and picks them (-m 1 for PR merges; variant-only commits commented out on a twin's second line). Does not run anything.",
+            "inputSchema": { "type": "object", "properties": {
+                "query": { "type": "string", "description": "Work item id, PR number, sha prefix or text that identifies the change." },
+                "branch": { "type": "string", "description": "Tracked destination branch." },
+                "repo": { "type": "string" }
+            }, "required": ["query", "branch"] }
+        },
+        {
             "name": "list_repos",
-            "description": "Configured repos with their tracked branches and index size.",
+            "description": "Configured repos with their tracked branches, environments, twin pairs and index size.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -89,7 +98,11 @@ pub fn run(cfg: Config, conn: Connection) -> Result<()> {
                 }
             }
             _ => {
-                writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {method}") } }))?;
+                writeln!(
+                    stdout,
+                    "{}",
+                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {method}") } })
+                )?;
                 stdout.flush()?;
                 continue;
             }
@@ -118,6 +131,13 @@ fn call(cfg: &Config, conn: &Connection, name: &str, args: &Value) -> Result<Val
             s(args, "repo").context("repo is required")?,
             s(args, "source").context("source is required")?,
             s(args, "destination").context("destination is required")?,
+        ),
+        "port_change" => query::port(
+            conn,
+            cfg,
+            s(args, "query").context("query is required")?,
+            s(args, "branch").context("branch is required")?,
+            s(args, "repo"),
         ),
         "list_repos" => query::repos(conn, cfg),
         "reindex" => {
