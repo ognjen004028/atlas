@@ -22,6 +22,13 @@ fn commit(dir: &Path, file: &str, content: &str, msg: &str) -> String {
     git(dir, &["rev-parse", "HEAD"])
 }
 
+/// Waits until the committer time (whole seconds) has moved on. Atlas takes the earliest commit of a part as its
+/// original and the rest as copies, as in real history; a copy made in the same second as its original would make
+/// that choice a coin flip.
+fn after_a_second() {
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+}
+
 struct Fixture {
     root: PathBuf,
     repo: PathBuf,
@@ -57,8 +64,7 @@ fn fixture(name: &str) -> Fixture {
     std::fs::create_dir_all(repo.join("auth")).unwrap();
     commit(&repo, "auth/msal.config.ts", "token refresh\n", "chore: wire token refresh");
 
-    // Copies are made later than originals, as in real history (committer time orders them).
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    after_a_second();
     git(&repo, &["checkout", "-q", "release"]);
     git(&repo, &["cherry-pick", &a]);
     // PROD was deployed from release right after A came over.
@@ -310,6 +316,7 @@ fn port_takes_pr_merges_from_one_source_line() {
     let fix = commit(r, "vote.txt", "tidy\n", "fix: 456789 tidy vote list");
     git(r, &["checkout", "-q", "main"]);
     git(r, &["merge", "-q", "--no-ff", "fix-a", "-m", "Merged PR 11: fix: 456789 tidy vote list"]);
+    after_a_second();
     git(r, &["checkout", "-q", "-b", "fix-b", "release"]);
     git(r, &["cherry-pick", &fix]);
     git(r, &["checkout", "-q", "release"]);
@@ -355,6 +362,7 @@ fn mixed_change_is_complete_on_base_line_without_its_auth_part() {
     let r = &f.repo;
     let func = commit(r, "notes.txt", "notes\n", "feat: 567890 meeting notes");
     commit(r, "auth/msal.config.ts", "token refresh\nnotes scope\n", "feat: 567890 meeting notes scope");
+    after_a_second();
     git(r, &["checkout", "-q", "release"]);
     git(r, &["cherry-pick", &func]);
     git(r, &["checkout", "-q", "main"]);
