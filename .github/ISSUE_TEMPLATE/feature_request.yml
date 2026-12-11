@@ -1,29 +1,29 @@
-name: Feature request
-description: Suggest an improvement to atlas
-title: "[Feature]: "
+name: Idea
+description: Propose something atlas should do
+title: "idea: "
 labels: ["enhancement", "needs-triage"]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem/use case
-      description: What workflow are you trying to improve?
+      label: What are you trying to do?
+      description: The task or question atlas doesn't help with today
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed solution
-      description: Describe the behavior you'd like in atlas
+      label: What would help
+      description: How atlas could handle it
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
-      description: Workarounds or other approaches you tried
+      label: What you do now
+      description: Workarounds, or other tools you've tried
   - type: textarea
     id: context
     attributes:
-      label: Additional context
-      description: Config (redacted), branch setup, screenshots, or references
+      label: Anything else
+      description: Branch layout, a redacted config, screenshots or links

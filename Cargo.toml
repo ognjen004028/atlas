@@ -4,6 +4,7 @@ description = "Where does a feature live: search the git history by meaning and 
 repository = "https://github.com/ognjen004028/atlas"
 version = "0.1.0"
 edition = "2024"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]
@@ -30,5 +31,5 @@ inherits = "release"
 lto = "thin"
 
 [package.metadata.dist]
-# atlas isn't published to crates.io (publish = false), but the binary ships in GitHub Releases.
+# Build release archives with cargo-dist even though the crate is never published to crates.io.
 dist = true

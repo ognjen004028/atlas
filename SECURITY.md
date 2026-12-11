@@ -1,21 +1,19 @@
-# Security
+# Security policy
 
-## Supported versions
+Fixes go into the newest release only, so stay on the latest version.
 
-Only the latest release gets fixes.
+## How to report
 
-## Reporting a vulnerability
+Use GitHub's private reporting:
+[open a security advisory](https://github.com/ognjen004028/atlas/security/advisories/new). Public issues are the
+wrong place for this. Include the steps to reproduce, what an attacker could do, and the output of `atlas version`.
+You'll get an answer quickly, and you'll be credited in the advisory unless you ask not to be.
 
-Please don't open a public issue. Report it privately on GitHub:
-[Security → Report a vulnerability](https://github.com/ognjen004028/atlas/security/advisories/new). Say what you
-found, how to reproduce it and which version you ran (`atlas version`). You'll hear back as soon as possible, and the
-fix and its advisory credit you unless you'd rather they didn't.
+The areas I care about most:
 
-What matters most:
-
-- **Tokens**: the work item token (`ATLAS_ADO_TOKEN`) and anything that could leak it to a log, a command line or
-  another host.
-- **Commands from outside**: a commit message, branch name, work item title or config value that makes atlas run a
-  program or a git command it shouldn't. Atlas never runs or pushes the Port scripts it writes.
-- **The local servers**: the web UI (`atlas serve`) and the MCP server (`atlas mcp`) reading or changing more than
-  they should, or answering anything but this machine.
+- **The work item token** (`ATLAS_ADO_TOKEN`): any way it could end up in a log, on a command line or at a host other
+  than the configured one.
+- **Untrusted text**: commit messages, branch names, work item titles or config values that get atlas to run a program
+  or git command it shouldn't. Port scripts are only printed, never run by atlas.
+- **The local servers**: the web UI (`atlas serve`) or MCP server (`atlas mcp`) exposing or changing more than they
+  should, or being reachable from other machines.

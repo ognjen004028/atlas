@@ -1,6 +1,6 @@
 # Changelog
 
-What changed in each atlas version, newest first. How to release a version: README, "Releasing".
+Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
 ## [0.1.0] - 2026-12-11
 

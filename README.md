@@ -42,22 +42,23 @@ Titles are also given to Claude by `enrich`, which makes the summaries better.
 
 ## Install
 
-In PowerShell:
+Windows, one line in PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.ps1 | iex"
 ```
 
-It puts `atlas.exe` in `%USERPROFILE%\.local\bin` and adds that to your PATH. Every release also has the zip and its
-`.sha256` on the [releases page](https://github.com/ognjen004028/atlas/releases). On Linux or macOS, or from the
-latest source (with [Rust](https://rustup.rs)):
+The script copies `atlas.exe` to `%USERPROFILE%\.local\bin` and puts that folder on your PATH. If you'd rather do it
+by hand, each [release](https://github.com/ognjen004028/atlas/releases) has a zip with a `.sha256` next to it.
+
+Any platform, built from the latest source (needs [Rust](https://rustup.rs)):
 
 ```powershell
 cargo install --locked --git https://github.com/ognjen004028/atlas
 ```
 
-or build it yourself with `cargo build --release`. The binary is `target/release/atlas.exe`. `atlas version` shows
-which one you have.
+or build it yourself with `cargo build --release`. The binary is `target/release/atlas.exe`. Run `atlas version` to
+see what you have installed.
 
 ## Use
 
@@ -117,31 +118,44 @@ cargo deny check                   # licenses, sources, advisories (deny.toml)
 dist plan                          # what a release would build (cargo-dist)
 ```
 
-CI (`.github/workflows/rust.yml`) runs `lint` (fmt and clippy) and `test` on Windows, and `deny` (licenses, bans and
-sources) and `advisories` with cargo-deny, on every push to `main` and every pull request. Dependabot opens weekly
-updates for the crates and the actions.
+Every pull request and every push to `main` goes through `.github/workflows/rust.yml`: formatting and clippy (`lint`)
+and the tests (`test`) on a Windows runner, then cargo-deny for licenses, duplicate crates and sources (`deny`) and for
+security advisories (`advisories`). `lint`, `test` and `deny` must pass before a pull request can merge. Once a week
+Dependabot proposes crate and action updates.
 
 ### Releasing
 
-A release is a tag: pushing `v1.2.3` builds the Windows binary and publishes the GitHub release with it, its
-`.sha256` and the PowerShell installer (`.github/workflows/release.yml`, made by cargo-dist from
-`dist-workspace.toml`; after changing that file, `dist generate`).
+Releases are driven by tags. When a `v1.2.3` tag reaches GitHub, `.github/workflows/release.yml` builds the Windows
+zip, its checksum and the PowerShell installer and publishes them as a GitHub release. cargo-dist writes that
+workflow from `dist-workspace.toml`; whenever the config changes, regenerate it with `dist generate`.
 
-1. Add a section on top of [CHANGELOG.md](CHANGELOG.md): `## [0.2.1] - 2026-11-02` and what changed, under
-   `### Added` / `### Changed` / `### Fixed`. The release notes are taken from it.
-2. Bump `version` in `Cargo.toml` (semantic versioning: a new feature 0.3.0, a fix 0.2.1).
-3. Run the tests and `dist plan`, commit, then tag and push:
+1. Describe the release at the top of [CHANGELOG.md](CHANGELOG.md) under a heading like `## [0.2.1] - 2026-11-02`,
+   grouped into `### Added`, `### Changed` and `### Fixed`. That text becomes the release notes.
+2. Set the new `version` in `Cargo.toml`, following semver: new features raise the minor number (0.3.0), fixes the
+   patch number (0.2.1).
+3. Check that `cargo test` and `dist plan` are happy, commit, then create the tag and push both:
 
    ```powershell
    git tag v0.2.1
    git push origin main v0.2.1
    ```
 
-The installer downloads the release without signing in, so it works only while the repo is public; from a private
-repo, download the zip from the releases page while signed in, or use `cargo install`.
+The install script fetches releases anonymously, so it only works when the repository is public. While it's private,
+grab the zip from the releases page in a signed-in browser, use `gh release download`, or install with `cargo install`.
 
 ## Community
 
-- **Bugs and ideas**: the [issue forms](https://github.com/ognjen004028/atlas/issues/new/choose).
-- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md); everyone follows the [code of conduct](CODE_OF_CONDUCT.md).
-- **Security problems**: privately, as [SECURITY.md](SECURITY.md) says.
+- **Found a bug or have an idea?** Open an issue from the [templates](https://github.com/ognjen004028/atlas/issues/new/choose).
+- **Want to help?** Start with [CONTRIBUTING.md](CONTRIBUTING.md). The [code of conduct](CODE_OF_CONDUCT.md) applies
+  everywhere.
+- **Security issue?** Report it privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+atlas is source-available under the [atlas Source-Available License](LICENSE). You can install it and run it as a
+tool for anything you like, at home or at work, for yourself or for your employer. You need written permission to go
+further: redistributing or reselling it, hosting it for others, shipping changed versions or keeping a separate fork.
+Ask in this repository.
+
+Contributions are welcome. A fork may only be used to prepare pull requests, and every contribution is made under the
+Contributor Agreement in [CONTRIBUTING.md](CONTRIBUTING.md).

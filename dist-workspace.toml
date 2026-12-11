@@ -1,8 +1,8 @@
 [workspace]
 members = ["cargo:."]
 
-# Config for 'dist' (cargo-dist): what a release tag builds and publishes. For now Windows only, with the PowerShell
-# install script; other platforms come later.
+# cargo-dist settings: what a pushed version tag builds and attaches to the GitHub release. Currently a Windows build
+# plus a PowerShell install script.
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.32.0"
@@ -13,18 +13,18 @@ installers = ["powershell"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["x86_64-pc-windows-msvc"]
 # Path that installers should place binaries in
-# Not ~/.cargo/bin: most people who run atlas have no Rust. The XDG bin folder, as uv and others do.
+# ~/.local/bin rather than ~/.cargo/bin, since most users won't have a Rust toolchain installed.
 install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
 # Where to host releases
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
-# The release archives and their .sha256
+# Archive formats, each published with a SHA-256 checksum
 unix-archive = ".tar.gz"
 windows-archive = ".zip"
 checksum = "sha256"
-# What goes in the archive next to the binary
+# Files packed into the archive alongside atlas.exe
 auto-includes = false
-include = ["README.md", "CHANGELOG.md", "atlas.example.toml"]
-# Pull requests only plan the release; nothing is built or uploaded for them
+include = ["LICENSE", "README.md", "CHANGELOG.md", "atlas.example.toml"]
+# On pull requests, only check that a release could be planned; build and upload nothing
 pr-run-mode = "plan"

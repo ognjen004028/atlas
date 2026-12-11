@@ -1,11 +1,11 @@
 # Code of conduct
 
-atlas follows the [Contributor Covenant, version 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/)
-in its issues and pull requests.
+Everyone taking part in atlas issues and pull requests is expected to follow the
+[Contributor Covenant 2.1](https://www.contributor-covenant.org/version/2/1/code_of_conduct/).
 
-In short: be welcoming and patient, assume good intent, and criticise ideas rather than people. Harassment, insults,
-personal attacks and publishing someone's private information aren't welcome, whoever they come from.
+Put simply: be kind and patient with each other, read others' words charitably, and argue with ideas, not people.
+Harassment, insults, personal attacks and sharing someone's private information are not tolerated from anyone.
 
-To report something, contact the maintainer privately through the details on
-[their GitHub profile](https://github.com/ognjen004028). Reports are kept confidential. The maintainer can edit or
-remove comments, close threads, and block people who break these rules.
+If something happens, get in touch privately using the contact details on
+[the maintainer's GitHub profile](https://github.com/ognjen004028). Reports stay confidential. The maintainer may edit
+or delete comments, lock threads and block anyone who doesn't follow these rules.

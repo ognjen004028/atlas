@@ -1,5 +1,5 @@
-# cargo deny check: the crates atlas ships with carry licenses it may ship (licenses), come from crates.io only
-# (sources), and aren't pulled in twice in clashing ways (bans); `advisories` reports known vulnerabilities.
+# Policy for `cargo deny check`. licenses: every dependency must use one of the licenses below. sources: crates come
+# from crates.io only. bans: no wildcard version requirements. advisories: report RustSec advisories.
 
 [graph]
 all-features = true
@@ -26,7 +26,7 @@ allow = [
     "Zlib",
 ]
 
-# atlas itself isn't published to crates.io.
+# Skip the license check for atlas itself: it is not published (publish = false) and has its own LICENSE.
 [licenses.private]
 ignore = true
 

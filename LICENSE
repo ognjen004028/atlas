@@ -1,0 +1,137 @@
+atlas Source-Available License 1.0
+
+Copyright (c) 2026 Ognjen Maričić
+
+The source code of atlas is published so that people can read it, use the
+tool and help improve it. It is not open source. This license explains what
+you are allowed to do with it. Anything it does not allow is not allowed.
+
+
+TERMS USED HERE
+
+  The Author      Ognjen Maričić, who wrote atlas and holds its copyright.
+
+  atlas           All material in the Home Repository and in the releases
+                  published from it, in any version: source code, compiled
+                  programs, scripts, web assets, documentation, images and
+                  any other files.
+
+  Home Repository https://github.com/ognjen004028/atlas
+
+  Licensee        Whoever uses atlas under this license, whether an
+                  individual or an organisation. An organisation's staff
+                  and contractors are covered when they act for it.
+
+  Internal Use    Running atlas yourself as a tool, for any purpose and in
+                  any setting, private or commercial, including inside a
+                  business and in paid work for clients. Internal Use never
+                  includes providing atlas, or anything built from it, to
+                  other people as a product or a hosted service, or charging
+                  for it.
+
+
+A. PERMISSION
+
+As long as you keep to every condition of this license, the Author allows
+you, free of charge, to download, install and run atlas for Internal Use,
+using copies that come unchanged from the Home Repository or its releases.
+This permission is personal to you: it is not exclusive, and you may not
+pass it on or grant it to anyone else. An organisation may extend it to its
+own staff and contractors for the organisation's work.
+
+
+B. HELPING WITH DEVELOPMENT
+
+You may fork the Home Repository on the hosting platform and change your
+fork, but only to prepare pull requests for the Home Repository. A changed
+copy may be run solely for building and testing those pull requests. A fork
+may not be used for anything else: not published, released, packaged,
+promoted or kept up as a separate version of atlas. Remove it once your pull
+requests no longer need it.
+
+Contributions are accepted only on the terms of the Contributor Agreement in
+CONTRIBUTING.md. By opening a pull request you accept those terms.
+
+
+C. RESTRICTIONS
+
+Without written permission from the Author, you must not:
+
+  1. use atlas beyond Internal Use, for example by selling it, marketing it
+     as a product, running it as a service for others, or otherwise making
+     it available for others to use;
+  2. copy, publish, redistribute, mirror or host atlas or any part of it,
+     whether original or changed, as source or as binaries, in any form of
+     distribution;
+  3. create, use or distribute modified versions or works derived from
+     atlas, apart from what section B allows;
+  4. sell, rent, lend, sublicense or otherwise hand over atlas or any rights
+     in it;
+  5. run a fork, port or reimplementation of atlas outside the Home
+     Repository, or present yourself as maintaining one;
+  6. feed atlas, in whole or in part, into the training, tuning or
+     evaluation of machine-learning models, or into any dataset;
+  7. remove or alter any copyright notice, this license, or the name and
+     branding of atlas; or
+  8. use the name "atlas" as the name of this tool, or the Author's name, to
+     endorse or promote anything.
+
+Rights that the hosting platform's terms of service give its users, such as
+viewing or forking a public repository, exist only on that platform and only
+to the extent those terms demand. They do not widen this license.
+
+
+D. OTHER PERMISSIONS
+
+For any use this license does not cover, ask the Author through the Home
+Repository. The Author may say no, or agree on conditions of the Author's
+choosing.
+
+
+E. OWNERSHIP
+
+atlas is licensed to you, not sold. The Author keeps every right in it,
+including copyright, and including the parts contributed by others under
+the Contributor Agreement. This license gives you no patent or trademark
+rights and transfers no ownership.
+
+
+F. OTHER PEOPLE'S CODE
+
+atlas is built with third-party libraries that have their own licenses.
+Those licenses govern those libraries; this license governs the rest.
+
+
+G. TERMINATION
+
+If you break any condition of this license, your permission ends at once,
+without notice. You must then stop using atlas and delete all copies you
+hold. Sections C, E, H and I still apply after that.
+
+This license also covers versions of atlas released before it was added.
+The Author may release future versions under other terms, which then apply
+to those versions.
+
+
+H. NO WARRANTY
+
+ATLAS IS PROVIDED "AS IS". THE AUTHOR GIVES NO WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING ANY WARRANTY OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, TITLE OR NON-INFRINGEMENT. THE ENTIRE RISK OF USING IT
+IS YOURS.
+
+
+I. LIABILITY
+
+AS FAR AS THE LAW PERMITS, THE AUTHOR WILL NOT BE LIABLE FOR ANY LOSS OR
+DAMAGE OF ANY KIND, DIRECT OR INDIRECT, INCLUDING LOST DATA, LOST PROFITS
+OR LOST BUSINESS, ARISING FROM ATLAS OR ITS USE, EVEN IF TOLD SUCH LOSS WAS
+POSSIBLE.
+
+
+J. GENERAL
+
+If any part of this license cannot be enforced, that part is narrowed to
+the smallest extent that makes it enforceable, and the remainder continues
+in force. The Author not enforcing a term at some point does not waive the
+right to enforce it later.

@@ -1,36 +1,35 @@
 name: Bug report
-description: Report a reproducible problem in atlas
-title: "[Bug]: "
+description: Something in atlas doesn't work as it should
+title: "bug: "
 labels: ["bug", "needs-triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting a bug. Please redact secrets, tokens, organisation URLs, repo paths and work item titles
-        from logs, config files and screenshots.
+        Before you paste anything, strip out tokens, organisation URLs, repo paths and work item titles.
   - type: input
     id: version
     attributes:
-      label: atlas version
-      description: Output of `atlas version`
-      placeholder: 0.1.0
+      label: Version
+      description: What `atlas version` prints
+      placeholder: atlas 0.1.0
     validations:
       required: true
   - type: dropdown
     id: os
     attributes:
-      label: Operating system
+      label: OS
       options:
         - Windows
         - Linux
         - macOS
-        - Other
+        - Something else
     validations:
       required: true
   - type: dropdown
     id: surface
     attributes:
-      label: Where it happened
+      label: Part of atlas
       options:
         - Web UI (atlas serve)
         - MCP server (atlas mcp)
@@ -40,29 +39,29 @@ body:
   - type: textarea
     id: summary
     attributes:
-      label: What happened?
-      description: Clear description of the issue
+      label: The problem
+      description: What went wrong?
     validations:
       required: true
   - type: textarea
     id: steps
     attributes:
-      label: Steps to reproduce
+      label: How to make it happen
       placeholder: |
-        1. Run ...
-        2. Open ...
-        3. Search for ...
+        1. atlas index ...
+        2. Search for ...
+        3. The change shows ...
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: What you expected instead
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Relevant logs/output
-      description: Paste relevant console output or attach files (redacted)
+      label: Output
+      description: Terminal output or other files that help, cleaned of anything private
       render: shell

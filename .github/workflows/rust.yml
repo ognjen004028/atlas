@@ -1,6 +1,6 @@
 name: rust
 
-# Windows only for now (atlas ships for Windows first); Linux and macOS come with their releases.
+# atlas is released for Windows, so lint and test run there. Other platforms get runners when they get releases.
 on:
   push:
     branches: [main]
@@ -32,7 +32,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 
-  # Licenses atlas may ship, crates from crates.io only (deny.toml). Required for main.
+  # deny.toml policy: allowed licenses, crates.io as the only source, no wildcard versions. Must pass to merge.
   deny:
     runs-on: ubuntu-latest
     steps:
@@ -41,7 +41,7 @@ jobs:
         with:
           command: check bans licenses sources
 
-  # Known vulnerabilities in the crates. Not required: a new advisory can turn up without any change here.
+  # RustSec advisories for the dependency tree. Informational only, since an advisory can appear on an unchanged tree.
   advisories:
     runs-on: ubuntu-latest
     steps:
