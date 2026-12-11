@@ -1,0 +1,26 @@
+# Weekly updates for the crates and the workflows' actions; minor and patch versions come as one pull request.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    labels: ["dependencies", "area: ci"]
+    groups:
+      crates:
+        update-types: [minor, patch]
+
+  # Not release.yml: cargo-dist generates it, refuses to release from a changed copy, and updates its actions itself
+  # (`dist generate` after upgrading cargo-dist).
+  - package-ecosystem: github-actions
+    directory: /
+    exclude-paths:
+      - .github/workflows/release.yml
+    schedule:
+      interval: weekly
+      day: monday
+    labels: ["dependencies", "area: ci"]
+    groups:
+      actions:
+        update-types: [minor, patch]

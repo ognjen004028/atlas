@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: A security problem
+    url: https://github.com/ognjen004028/atlas/security/advisories/new
+    about: Report it privately (SECURITY.md), not as a public issue

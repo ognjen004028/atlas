@@ -1,7 +1,10 @@
 [package]
 name = "atlas"
+description = "Where does a feature live: search the git history by meaning and see which release branches have it"
+repository = "https://github.com/ognjen004028/atlas"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"
@@ -20,3 +23,12 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+[package.metadata.dist]
+# atlas isn't published to crates.io (publish = false), but the binary ships in GitHub Releases.
+dist = true

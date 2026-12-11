@@ -42,11 +42,22 @@ Titles are also given to Claude by `enrich`, which makes the summaries better.
 
 ## Install
 
+In PowerShell:
+
 ```powershell
-cargo install --git https://github.com/ognjen004028/atlas
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.ps1 | iex"
 ```
 
-or build it yourself with `cargo build --release`. The binary is `target/release/atlas.exe`.
+It puts `atlas.exe` in `%USERPROFILE%\.local\bin` and adds that to your PATH. Every release also has the zip and its
+`.sha256` on the [releases page](https://github.com/ognjen004028/atlas/releases). On Linux or macOS, or from the
+latest source (with [Rust](https://rustup.rs)):
+
+```powershell
+cargo install --locked --git https://github.com/ognjen004028/atlas
+```
+
+or build it yourself with `cargo build --release`. The binary is `target/release/atlas.exe`. `atlas version` shows
+which one you have.
 
 ## Use
 
@@ -94,3 +105,43 @@ cargo test
 ```
 
 The tests build a throwaway git repo with a clean cherry-pick, a conflicting replay, a missing change, a release-only fix, a variant-only change and an environment pinned to a tag, then check every status, the compare lists, port plans, incremental indexing, search, CSV import and the Azure DevOps title fetch (against a local stand-in server).
+
+## Development
+
+```powershell
+cargo run -- serve --open          # the web UI on this folder's atlas.toml
+cargo test                         # the tests below
+cargo fmt --check                  # formatting (rustfmt.toml: 120 columns)
+cargo clippy --all-targets -- -D warnings
+cargo deny check                   # licenses, sources, advisories (deny.toml)
+dist plan                          # what a release would build (cargo-dist)
+```
+
+CI (`.github/workflows/rust.yml`) runs `lint` (fmt and clippy) and `test` on Windows, and `deny` (licenses, bans and
+sources) and `advisories` with cargo-deny, on every push to `main` and every pull request. Dependabot opens weekly
+updates for the crates and the actions.
+
+### Releasing
+
+A release is a tag: pushing `v1.2.3` builds the Windows binary and publishes the GitHub release with it, its
+`.sha256` and the PowerShell installer (`.github/workflows/release.yml`, made by cargo-dist from
+`dist-workspace.toml`; after changing that file, `dist generate`).
+
+1. Add a section on top of [CHANGELOG.md](CHANGELOG.md): `## [0.2.1] - 2026-11-02` and what changed, under
+   `### Added` / `### Changed` / `### Fixed`. The release notes are taken from it.
+2. Bump `version` in `Cargo.toml` (semantic versioning: a new feature 0.3.0, a fix 0.2.1).
+3. Run the tests and `dist plan`, commit, then tag and push:
+
+   ```powershell
+   git tag v0.2.1
+   git push origin main v0.2.1
+   ```
+
+The installer downloads the release without signing in, so it works only while the repo is public; from a private
+repo, download the zip from the releases page while signed in, or use `cargo install`.
+
+## Community
+
+- **Bugs and ideas**: the [issue forms](https://github.com/ognjen004028/atlas/issues/new/choose).
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md); everyone follows the [code of conduct](CODE_OF_CONDUCT.md).
+- **Security problems**: privately, as [SECURITY.md](SECURITY.md) says.
