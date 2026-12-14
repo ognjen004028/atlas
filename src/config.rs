@@ -58,6 +58,7 @@ pub struct RawEnv {
     pub git_ref: String,
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub db: PathBuf,
     pub since: String,
@@ -68,6 +69,7 @@ pub struct Config {
     pub repos: Vec<RepoConfig>,
 }
 
+#[derive(Clone)]
 pub struct RepoConfig {
     pub name: String,
     pub path: PathBuf,
@@ -86,6 +88,7 @@ pub struct RepoConfig {
     pub work_item_token_env: String,
 }
 
+#[derive(Clone)]
 pub struct Env {
     pub name: String,
     pub git_ref: String,

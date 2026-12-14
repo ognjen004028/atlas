@@ -74,43 +74,45 @@ pub fn run(cfg: Config, conn: Connection) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+        if let Some(reply) = handle(&cfg, &conn, &line?)? {
+            writeln!(stdout, "{reply}")?;
+            stdout.flush()?;
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        let Some(id) = msg.get("id").cloned() else { continue }; // notification
-        let method = msg["method"].as_str().unwrap_or_default();
-        let reply = match method {
-            "initialize" => json!({
-                "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "atlas", "version": env!("CARGO_PKG_VERSION") }
-            }),
-            "ping" => json!({}),
-            "tools/list" => json!({ "tools": tools() }),
-            "tools/call" => {
-                let name = msg["params"]["name"].as_str().unwrap_or_default();
-                let args = &msg["params"]["arguments"];
-                match call(&cfg, &conn, name, args) {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v)? }] }),
-                    Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
-                }
-            }
-            _ => {
-                writeln!(
-                    stdout,
-                    "{}",
-                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {method}") } })
-                )?;
-                stdout.flush()?;
-                continue;
-            }
-        };
-        writeln!(stdout, "{}", json!({ "jsonrpc": "2.0", "id": id, "result": reply }))?;
-        stdout.flush()?;
     }
     Ok(())
+}
+
+/// The JSON-RPC response to one line from the client, or None for blank lines, unparseable lines and notifications.
+pub(crate) fn handle(cfg: &Config, conn: &Connection, line: &str) -> Result<Option<Value>> {
+    if line.trim().is_empty() {
+        return Ok(None);
+    }
+    let Ok(msg) = serde_json::from_str::<Value>(line) else { return Ok(None) };
+    let Some(id) = msg.get("id").cloned() else { return Ok(None) }; // notification
+    let method = msg["method"].as_str().unwrap_or_default();
+    let reply = match method {
+        "initialize" => json!({
+            "protocolVersion": msg["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "atlas", "version": env!("CARGO_PKG_VERSION") }
+        }),
+        "ping" => json!({}),
+        "tools/list" => json!({ "tools": tools() }),
+        "tools/call" => {
+            let name = msg["params"]["name"].as_str().unwrap_or_default();
+            let args = &msg["params"]["arguments"];
+            match call(cfg, conn, name, args) {
+                Ok(v) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v)? }] }),
+                Err(e) => json!({ "content": [{ "type": "text", "text": format!("{e:#}") }], "isError": true }),
+            }
+        }
+        _ => {
+            return Ok(Some(
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("unknown method {method}") } }),
+            ));
+        }
+    };
+    Ok(Some(json!({ "jsonrpc": "2.0", "id": id, "result": reply })))
 }
 
 fn s<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
