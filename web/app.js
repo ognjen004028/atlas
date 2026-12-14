@@ -5,8 +5,15 @@ const WORD = { direct: 'on it', cp: 'copied', partial: 'partly', missing: 'missi
 const date = (t) => (t ? new Date(t * 1000).toISOString().slice(0, 10) : '');
 let repos = [];
 
-async function api(path, opts) {
-  const r = await fetch(path, opts);
+// Every request carries X-Atlas: the server refuses changes without it, which keeps other web pages out.
+async function api(path, opts = {}) {
+  const o = { ...opts, headers: { 'X-Atlas': '1', ...opts.headers } };
+  if ('json' in o) {
+    o.body = JSON.stringify(o.json);
+    o.headers['Content-Type'] = 'application/json';
+    delete o.json;
+  }
+  const r = await fetch(path, o);
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -51,6 +58,7 @@ document.querySelectorAll('nav button').forEach((b) =>
     document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('on', x === b));
     document.querySelectorAll('main section').forEach((s) => (s.hidden = s.id !== 'tab-' + b.dataset.tab));
     if (b.dataset.tab === 'matrix') loadMatrix();
+    if (b.dataset.tab === 'settings') loadSettings();
   }),
 );
 
@@ -266,4 +274,273 @@ $('#btn-enrich').addEventListener('click', async () => {
   pollJob();
 });
 
+// --- settings ---
+// The TOML text is the one source of truth: visual edits go through the server, which rewrites the draft without
+// losing comments, and land in the editor unsaved. Save writes atlas.toml and the server puts it in force.
+const set = { loaded: false, base: '', check: null, good: null, repo: 0, timer: 0, seq: 0, open: new Set() };
+const ed = $('#toml');
+
+const ago = (t) => {
+  const s = Date.now() / 1000 - t;
+  const [n, u] = s < 3600 ? [s / 60, 'min'] : s < 86400 ? [s / 3600, 'h'] : s < 86400 * 60 ? [s / 86400, 'd'] : [s / 86400 / 30, 'mo'];
+  return `${Math.max(1, Math.floor(n))} ${u} ago`;
+};
+
+async function loadSettings(force) {
+  if (set.loaded && !force) return;
+  try {
+    const s = await api('/api/settings');
+    set.base = s.text;
+    set.loaded = true;
+    $('#set-path').textContent = s.path;
+    ed.value = s.text;
+    setCheck(s.check);
+    paint();
+  } catch (e) {
+    message('err', e.message);
+  }
+}
+
+function message(kind, text) {
+  const m = $('#set-msg');
+  m.hidden = !text;
+  m.className = kind;
+  m.textContent = text || '';
+}
+
+// --- the TOML editor: a transparent textarea over a highlighted copy of its text ---
+function hlValue(s) {
+  let out = '';
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    const rest = s.slice(i);
+    let m;
+    if (c === '#') return out + `<span class="t-com">${esc(rest)}</span>`;
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < s.length && s[j] !== c) j += c === '"' && s[j] === '\\' ? 2 : 1;
+      out += `<span class="t-str">${esc(s.slice(i, j + 1))}</span>`;
+      i = j + 1;
+    } else if ((m = rest.match(/^(true|false|[+-]?\d[\d_]*(\.\d+)?)\b/))) {
+      out += `<span class="t-num">${esc(m[0])}</span>`;
+      i += m[0].length;
+    } else if ('[]{},='.includes(c)) {
+      out += `<span class="t-pun">${esc(c)}</span>`;
+      i++;
+    } else {
+      out += esc(c);
+      i++;
+    }
+  }
+  return out;
+}
+function hlLine(line) {
+  let m = line.match(/^(\s*)(\[\[?[^\]#]*\]\]?)(.*)$/);
+  if (m) return esc(m[1]) + `<span class="t-tbl">${esc(m[2])}</span>` + hlValue(m[3]);
+  m = line.match(/^(\s*)([A-Za-z0-9_.-]+)(\s*=)(.*)$/);
+  if (m) return esc(m[1]) + `<span class="t-key">${esc(m[2])}</span>` + hlValue(m[3] + m[4]);
+  return hlValue(line);
+}
+function paint() {
+  const lines = ed.value.split('\n');
+  $('#hl').innerHTML = lines.map(hlLine).join('\n') + '\n';
+  const bad = set.check && set.check.error && set.check.error.line;
+  $('#gutter').innerHTML = lines.map((_, i) => (i + 1 === bad ? `<span class="err">${i + 1}</span>` : i + 1)).join('\n');
+  const dirty = ed.value !== set.base;
+  $('#set-state').textContent = dirty ? '● unsaved changes' : 'saved';
+  $('#set-state').classList.toggle('dirty', dirty);
+  $('#set-save').disabled = !dirty;
+  $('#set-revert').disabled = !dirty;
+}
+ed.addEventListener('input', () => {
+  paint();
+  clearTimeout(set.timer);
+  set.timer = setTimeout(recheck, 350);
+});
+ed.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.ctrlKey && !e.altKey) {
+    e.preventDefault();
+    document.execCommand('insertText', false, '  ');
+  }
+});
+async function recheck() {
+  const seq = ++set.seq;
+  try {
+    const c = await api('/api/settings/check', { method: 'POST', json: { text: ed.value } });
+    if (seq === set.seq) setCheck(c);
+  } catch (e) {
+    message('err', e.message);
+  }
+}
+
+// --- the visual side, drawn from the last check of the draft ---
+function setCheck(c) {
+  set.check = c;
+  if (c.repos.length) set.good = c;
+  const g = set.good;
+  if (g && set.repo >= g.repos.length) set.repo = 0;
+  const warnings = g ? g.repos.flatMap((r) => r.warnings.map((w) => (g.repos.length > 1 ? `${r.name}: ${w}` : w))) : [];
+  if (c.error) message('err', (c.error.line ? `Line ${c.error.line}: ` : '') + c.error.message);
+  else if (warnings.length) message('warn', warnings.join('\n'));
+  else message('', '');
+  // A draft that does not parse cannot be edited visually; the last good one stays in view.
+  $('#set-visual').classList.toggle('off', !c.repos.length);
+  paint();
+  renderVisual();
+}
+
+function renderVisual() {
+  const g = set.good;
+  if (!g || !g.repos.length) return;
+  $('#set-repo-row').hidden = g.repos.length < 2;
+  $('#set-repo').innerHTML = g.repos.map((r, i) => `<option value="${i}">${esc(r.name)}</option>`).join('');
+  $('#set-repo').value = set.repo;
+  const r = g.repos[set.repo];
+
+  $('#set-patterns').innerHTML =
+    r.patterns
+      .map((p, i) => {
+        const names = r.refs.filter((x) => x.pattern === i).map((x) => x.name);
+        const open = set.open.has(p.pattern) && names.length;
+        return `<div class="item"><code class="grow">${esc(p.pattern)}</code>
+          <button class="n${p.count ? '' : ' none'}" data-toggle="${esc(p.pattern)}" title="Show the branches it matches">${p.count} ${p.count === 1 ? 'branch' : 'branches'}</button>
+          <button class="rm" data-op="remove_pattern" data-index="${i}" title="Stop tracking what this pattern matches">×</button></div>
+          ${open ? `<div class="matched">${names.map(esc).join('\n')}</div>` : ''}`;
+      })
+      .join('') || '<p class="hint">No branch is tracked yet. Track one below.</p>';
+
+  renderRefs();
+
+  const tracked = r.refs.filter((x) => x.pattern !== null).map((x) => x.name).sort();
+  $('#set-twins').innerHTML =
+    r.twins
+      .map((t, i) => `<div class="item"><code class="grow">${esc(t[0])} <span class="t-pun">+</span> ${esc(t[1])}</code>
+        <button class="rm" data-op="remove_twin" data-index="${i}" title="Remove this pair">×</button></div>`)
+      .join('') || '<p class="hint">No twin pairs.</p>';
+  for (const [id, pick] of [['#twin-a', 0], ['#twin-b', 1]]) {
+    const cur = $(id).value;
+    $(id).innerHTML = tracked.map((b) => `<option>${esc(b)}</option>`).join('');
+    $(id).value = tracked.includes(cur) ? cur : tracked[pick] || '';
+  }
+
+  $('#set-envs').innerHTML =
+    r.environments
+      .map((e, i) => `<div class="item"><code>${esc(e.name)}</code><span class="grow n">→ ${esc(e.ref)}</span>
+        <span class="${e.resolves ? 'direct' : 'missing'}" title="${e.resolves ? 'resolves to a commit' : 'does not resolve'}">${e.resolves ? '✓' : '✗'}</span>
+        <button class="rm" data-op="remove_environment" data-index="${i}" title="Remove this environment">×</button></div>`)
+      .join('') || '<p class="hint">No environments.</p>';
+  $('#env-refs').innerHTML = tracked.map((b) => `<option value="${esc(b)}">`).join('');
+}
+
+function renderRefs() {
+  const g = set.good;
+  if (!g) return;
+  const r = g.repos[set.repo];
+  const words = $('#set-filter').value.toLowerCase().split(/\s+/).filter(Boolean);
+  const only = $('#set-untracked').checked;
+  const hits = r.refs.filter((x) => (!only || x.pattern === null) && words.every((w) => x.name.toLowerCase().includes(w)));
+  const shown = hits.slice(0, 150);
+  $('#set-refs').innerHTML =
+    shown
+      .map((x) => {
+        let act;
+        if (x.pattern === null) act = `<button data-op="track_branch" data-branch="${esc(x.name)}">Track</button>`;
+        else if (r.patterns[x.pattern].count === 1)
+          act = `<button class="rm" data-op="remove_pattern" data-index="${x.pattern}" title="Remove its pattern ${esc(r.patterns[x.pattern].pattern)}">Untrack</button>`;
+        else act = `<span class="via" title="Tracked by ${esc(r.patterns[x.pattern].pattern)}, which matches more branches: edit it in the TOML">via ${esc(r.patterns[x.pattern].pattern)}</span>`;
+        return `<div class="item"><code class="grow">${esc(x.name)}</code><span class="ago">${x.time ? ago(x.time) : ''}</span>${act}</div>`;
+      })
+      .join('') +
+    (hits.length > shown.length ? `<p class="hint">${hits.length - shown.length} more: filter to narrow.</p>` : '') +
+    (hits.length ? '' : '<p class="hint">No branch matches.</p>');
+}
+
+async function edit(op) {
+  try {
+    const r = await api('/api/settings/edit', { method: 'POST', json: { text: ed.value, edit: { repo: set.repo, ...op } } });
+    ed.value = r.text;
+    setCheck(r.check);
+  } catch (e) {
+    message('err', e.message);
+  }
+}
+$('#set-visual').addEventListener('click', (e) => {
+  const t = e.target.closest('[data-toggle]');
+  if (t) {
+    const p = t.dataset.toggle;
+    set.open.has(p) ? set.open.delete(p) : set.open.add(p);
+    return renderVisual();
+  }
+  const b = e.target.closest('button[data-op]');
+  if (!b) return;
+  const op = { op: b.dataset.op };
+  if (b.dataset.index !== undefined) op.index = +b.dataset.index;
+  if (b.dataset.branch !== undefined) op.branch = b.dataset.branch;
+  edit(op);
+});
+$('#set-repo').addEventListener('change', () => {
+  set.repo = +$('#set-repo').value;
+  renderVisual();
+});
+$('#set-filter').addEventListener('input', renderRefs);
+$('#set-untracked').addEventListener('change', renderRefs);
+
+$('#twin-check').addEventListener('click', async () => {
+  const v = $('#twin-verdict');
+  v.hidden = false;
+  v.className = 'hint';
+  v.textContent = 'Checking…';
+  try {
+    const path = set.good.repos[set.repo].path;
+    const r = await api('/api/settings/relation', { method: 'POST', json: { path, a: $('#twin-a').value, b: $('#twin-b').value } });
+    v.className = `hint verdict-${r.verdict}`;
+    v.textContent = r.text;
+  } catch (e) {
+    v.textContent = e.message;
+  }
+});
+$('#twin-add').addEventListener('click', () => edit({ op: 'add_twin', variant: $('#twin-a').value, base: $('#twin-b').value }));
+$('#env-add').addEventListener('click', async () => {
+  await edit({ op: 'add_environment', name: $('#env-name').value, git_ref: $('#env-ref').value });
+  if (!$('#set-msg').classList.contains('err')) $('#env-name').value = $('#env-ref').value = '';
+});
+
+async function saveSettings() {
+  if (ed.value === set.base) return;
+  const text = ed.value;
+  try {
+    const r = await api('/api/settings', { method: 'POST', json: { text, base: set.base } });
+    set.base = text;
+    setCheck(r.check);
+    if (r.url) {
+      message('ok', `Saved. Atlas moves to ${r.url}…`);
+      return setTimeout(() => (location.href = `${r.url}/#settings`), 900);
+    }
+    message('ok', r.indexing ? 'Saved and in force. Indexing the branches it tracks now…' : 'Saved and in force. A job is running: press Fetch & index when it is done.');
+    pollJob();
+  } catch (e) {
+    message('err', `Not saved: ${e.message}`);
+  }
+}
+$('#set-save').addEventListener('click', saveSettings);
+$('#set-revert').addEventListener('click', () => {
+  $('#twin-verdict').hidden = true;
+  loadSettings(true);
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 's' && !$('#tab-settings').hidden) {
+    e.preventDefault();
+    saveSettings();
+  }
+});
+window.addEventListener('beforeunload', (e) => {
+  if (set.loaded && ed.value !== set.base) e.preventDefault();
+});
+
 loadRepos().then(pollJob);
+// After a save that moved Atlas to another port, come back to Settings.
+if (location.hash === '#settings') {
+  history.replaceState(null, '', '/');
+  document.querySelector('nav button[data-tab=settings]').click();
+}

@@ -62,6 +62,57 @@ pub fn list_refs(repo: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// (short ref name, committer time) for local and remote-tracking branches, newest first. Symbolic refs such as
+/// origin/HEAD are left out.
+pub fn list_refs_dated(repo: &Path) -> Result<Vec<(String, i64)>> {
+    let mut c = git(repo);
+    c.args([
+        "for-each-ref",
+        "--sort=-committerdate",
+        "--format=%(refname:short)%09%(committerdate:unix)%09%(symref)",
+        "refs/heads",
+        "refs/remotes",
+    ]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let (name, time, symref) = (f.next()?, f.next()?, f.next().unwrap_or(""));
+            (symref.is_empty() && !name.ends_with("/HEAD")).then(|| (name.to_string(), time.parse().unwrap_or(0)))
+        })
+        .collect())
+}
+
+/// Commits only on `a` and only on `b`.
+pub fn left_right_count(repo: &Path, a: &str, b: &str) -> Result<(usize, usize)> {
+    let mut c = git(repo);
+    c.args(["rev-list", "--left-right", "--count", &format!("{a}...{b}"), "--"]);
+    let out = run(c)?;
+    let mut n = out.split_whitespace().map(|x| x.parse().unwrap_or(0));
+    Ok((n.next().unwrap_or(0), n.next().unwrap_or(0)))
+}
+
+/// The non-merge commits on one side only, as (side, subject): side is '<' for `a`, '>' for `b`, and '=' for a
+/// commit with an identical patch on the other side.
+pub fn one_sided(repo: &Path, a: &str, b: &str) -> Result<Vec<(char, String)>> {
+    let mut c = git(repo);
+    c.args(["log", "--left-right", "--cherry-mark", "--no-merges", "--format=%m%x09%s", &format!("{a}...{b}"), "--"]);
+    Ok(run(c)?
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(m, s)| Some((m.chars().next()?, s.to_string())))
+        .collect())
+}
+
+/// Whether two revisions hold the same files.
+pub fn same_tree(repo: &Path, a: &str, b: &str) -> Result<bool> {
+    let mut c = git(repo);
+    c.args(["rev-parse", &format!("{a}^{{tree}}"), &format!("{b}^{{tree}}")]);
+    let out = run(c)?;
+    let trees: Vec<&str> = out.lines().collect();
+    Ok(trees.len() == 2 && trees[0] == trees[1])
+}
+
 /// The commit a ref, tag or sha points to, or None when it does not resolve.
 pub fn resolve(repo: &Path, rev: &str) -> Option<String> {
     let mut c = git(repo);

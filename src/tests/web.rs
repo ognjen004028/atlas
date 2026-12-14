@@ -7,14 +7,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 fn app(name: &str) -> (Fixture, Arc<AppState>, Router) {
     let f = fixture(name);
     let mut conn = db::open(&f.cfg.db).unwrap();
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
-    let state = Arc::new(AppState { cfg: f.cfg.clone(), conn: Mutex::new(conn), job: Mutex::new(Job::default()) });
+    let state = Arc::new(AppState::new(f.cfg.clone(), Some(f.root.join("atlas.toml")), conn));
     let router = web::router(state.clone());
     (f, state, router)
 }
@@ -34,8 +34,19 @@ impl Reply {
     }
 }
 
+/// A request as the Atlas page sends it: changes carry the X-Atlas header.
 async fn send(app: &Router, method: &str, uri: &str, body: &str) -> Reply {
-    let req = Request::builder().method(method).uri(uri).body(Body::from(body.to_string())).unwrap();
+    let mut req = Request::builder().method(method).uri(uri);
+    if method != "GET" {
+        req = req.header("x-atlas", "1");
+    }
+    if body.starts_with('{') {
+        req = req.header(header::CONTENT_TYPE, "application/json");
+    }
+    raw(app, req.body(Body::from(body.to_string())).unwrap()).await
+}
+
+async fn raw(app: &Router, req: Request<Body>) -> Reply {
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status();
     let content_type =
@@ -149,4 +160,78 @@ async fn import_adds_titles_and_respects_running_jobs() {
     let r = send(&app, "POST", "/api/enrich?limit=5", "").await.json();
     assert_eq!(r["started"], false);
     assert_eq!(state.job.lock().unwrap().kind, "index", "the running job is left alone");
+}
+
+#[tokio::test]
+async fn only_the_atlas_page_may_use_the_api() {
+    let (_f, _s, app) = app("web-guard");
+    let req = |method: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::builder().method(method).uri("/api/index?fetch=false");
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        r.body(Body::empty()).unwrap()
+    };
+    // Another page can send a POST, but not with a custom header (that needs a CORS preflight).
+    assert_eq!(raw(&app, req("POST", &[])).await.status, StatusCode::FORBIDDEN);
+    let r = raw(&app, req("POST", &[("x-atlas", "1"), ("origin", "https://evil.example")])).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.json()["error"].as_str().unwrap().contains("only the Atlas page"));
+    // A hostile name that resolves to 127.0.0.1 (DNS rebinding) is refused even for reads.
+    let get_as = |host: &str| Request::builder().uri("/api/repos").header("host", host).body(Body::empty()).unwrap();
+    assert_eq!(raw(&app, get_as("evil.example:4377")).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(raw(&app, get_as("localhost.evil.example")).await.status, StatusCode::FORBIDDEN);
+    for host in ["127.0.0.1:4377", "localhost:4377", "[::1]:4377"] {
+        assert_eq!(raw(&app, get_as(host)).await.status, StatusCode::OK, "{host}");
+    }
+    let ok = req("POST", &[("x-atlas", "1"), ("origin", "http://127.0.0.1:4377"), ("host", "127.0.0.1:4377")]);
+    assert_eq!(raw(&app, ok).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn settings_save_puts_the_config_in_force() {
+    let (f, state, app) = app("web-settings");
+    let path = f.root.join("atlas.toml");
+    let s = get(&app, "/api/settings").await.json();
+    let base = s["text"].as_str().unwrap().to_string();
+    assert_eq!(s["check"]["ok"], true);
+    assert_eq!(s["check"]["repos"][0]["name"], "demo");
+
+    // A visual edit returns the new text, checked; nothing is written yet.
+    let body =
+        json!({ "text": base, "edit": { "op": "add_environment", "repo": 0, "name": "UAT", "git_ref": "main" } });
+    let e = send(&app, "POST", "/api/settings/edit", &body.to_string()).await;
+    assert_eq!(e.status, StatusCode::OK, "{}", e.text());
+    let draft = e.json()["text"].as_str().unwrap().to_string();
+    assert!(draft.contains("name = \"UAT\""));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+
+    // Saving over a file that changed meanwhile is refused.
+    let stale = json!({ "text": draft, "base": "since = \"1 day ago\"" });
+    let r = send(&app, "POST", "/api/settings", &stale.to_string()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+
+    // A broken draft is refused and the file is left alone.
+    let broken = json!({ "text": "[[repo]\n", "base": base });
+    assert_eq!(send(&app, "POST", "/api/settings", &broken.to_string()).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+
+    // A good one is written and in force at once, and the index catches up.
+    while state.job.lock().unwrap().running {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let r = send(&app, "POST", "/api/settings", &json!({ "text": draft, "base": base }).to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = r.json();
+    assert_eq!(r["saved"], true);
+    assert_eq!(r["indexing"], true);
+    assert!(r["url"].is_null(), "same port");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), draft);
+    let envs: Vec<String> = state.cfg().repos[0].environments.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(envs, ["PROD", "UAT"]);
+
+    let check = send(&app, "POST", "/api/settings/check", &json!({ "text": "x = " }).to_string()).await.json();
+    assert_eq!(check["ok"], false);
+    let rel = json!({ "path": f.repo.to_string_lossy(), "a": "main", "b": "main" });
+    assert_eq!(send(&app, "POST", "/api/settings/relation", &rel.to_string()).await.json()["verdict"], "same");
 }
