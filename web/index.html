@@ -13,6 +13,7 @@
     <button data-tab="search" class="on">Search</button>
     <button data-tab="matrix">Matrix</button>
     <button data-tab="compare">Compare</button>
+    <button data-tab="settings">Settings</button>
   </nav>
   <div class="tools">
     <select id="repo" title="Repository"></select>
@@ -47,6 +48,49 @@
     </div>
     <p class="hint">First-parent commits of the left side that the right side does not have, oldest first. A commit counts as there when the right side has one with the same patch-id or subject. Either side can be an environment.</p>
     <div id="compare"></div>
+  </section>
+
+  <section id="tab-settings" hidden>
+    <div class="row set-bar">
+      <code id="set-path"></code>
+      <span id="set-state"></span>
+      <button id="set-revert" title="Throw away unsaved changes and load the file again">Revert</button>
+      <button id="set-save" class="primary" title="Write atlas.toml, put it in force and index (Ctrl+S)">Save &amp; reload</button>
+    </div>
+    <div id="set-msg" hidden></div>
+    <div class="set-grid">
+      <div id="set-visual">
+        <div class="row" id="set-repo-row" hidden><select id="set-repo" title="Repository"></select></div>
+        <h4>Tracked branches</h4>
+        <div id="set-patterns"></div>
+        <h4>Branches in git</h4>
+        <div class="row">
+          <input id="set-filter" type="search" placeholder="Filter, e.g. release">
+          <label><input id="set-untracked" type="checkbox" checked> untracked only</label>
+        </div>
+        <div id="set-refs"></div>
+        <h4>Twins</h4>
+        <p class="hint">Two lines that get the same work replayed into each other, the line with the extra variant first. Check tells replayed lines from a line that merges the other in, which needs no pair.</p>
+        <div id="set-twins"></div>
+        <div class="row">
+          <select id="twin-a" title="Variant line"></select><span class="arrow">+</span><select id="twin-b" title="Base line"></select>
+          <button id="twin-check">Check</button><button id="twin-add">Add pair</button>
+        </div>
+        <p id="twin-verdict" class="hint" hidden></p>
+        <h4>Environments</h4>
+        <div id="set-envs"></div>
+        <div class="row">
+          <input id="env-name" placeholder="Name, e.g. PROD" size="12">
+          <input id="env-ref" placeholder="Branch, tag or sha" list="env-refs">
+          <datalist id="env-refs"></datalist>
+          <button id="env-add">Add</button>
+        </div>
+      </div>
+      <div class="editor" title="atlas.toml">
+        <div id="gutter" aria-hidden="true"></div>
+        <div class="code"><pre id="hl" aria-hidden="true"></pre><textarea id="toml" spellcheck="false" wrap="off" autocapitalize="off" aria-label="atlas.toml"></textarea></div>
+      </div>
+    </div>
   </section>
 </main>
 

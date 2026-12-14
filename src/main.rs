@@ -5,6 +5,7 @@ mod git;
 mod index;
 mod mcp;
 mod query;
+mod settings;
 mod web;
 mod workitems;
 
@@ -84,7 +85,7 @@ fn main() -> Result<()> {
             let open = rest.iter().any(|a| a == "--open");
             let conn = db::open(&cfg.db)?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()?;
-            rt.block_on(web::serve(cfg, conn, open))?;
+            rt.block_on(web::serve(cfg, cfg_path, conn, open))?;
         }
         "mcp" => {
             let conn = db::open(&cfg.db)?;

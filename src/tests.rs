@@ -11,6 +11,7 @@ use std::process::Command;
 
 mod enrich;
 mod mcp;
+mod settings;
 mod web;
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -102,6 +103,8 @@ ref = "deployed-prod"
         db = root.join("atlas.db").to_string_lossy().replace('\\', "/"),
         repo = repo.to_string_lossy().replace('\\', "/"),
     );
+    // On disk too, for the Settings tab.
+    std::fs::write(root.join("atlas.toml"), &toml).unwrap();
     let raw: RawConfig = toml::from_str(&toml).unwrap();
     let cfg = config::from_raw(raw, &root.join("atlas.toml")).unwrap();
     Fixture { root, repo, cfg }

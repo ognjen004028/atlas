@@ -86,6 +86,26 @@ Indexing is incremental: only branches whose tip moved are re-read, and only com
 
 `enrich` runs `claude -p` with no tools and no session saved, 20 changes per call. Results are cached per change key, so they survive re-indexing. It needs a signed-in Claude CLI: run `claude auth login` once, or `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`.
 
+## Settings
+
+The web UI's *Settings* tab edits `atlas.toml` in two ways that stay in step:
+
+- **Visually.** Every branch in git, newest first, with *Track* (adds a pattern for exactly that branch) or *Untrack*
+  (removes a pattern that matches only it). Tracked patterns show what they match. Twin pairs and environments are
+  added and removed from lists, and *Check* tells whether two lines fit a twin pair: a line that merges the other in
+  needs none. These edits rewrite the draft without losing its comments or layout.
+- **As TOML**, in a highlighted editor. Every change is checked as you type, as `atlas` would load it: a broken line is
+  marked, and patterns that match nothing, twins that are not tracked and environments that do not resolve are
+  flagged.
+
+Nothing is written until *Save & reload* (Ctrl+S). It refuses a draft that would not load, or a file that changed on
+disk meanwhile, and otherwise puts the new config in force at once: the server indexes the branches it now tracks
+and, when the port changed, moves there and takes the page along. An `atlas mcp` server started before still has the
+old config until it is restarted.
+
+The web API answers only pages that Atlas served itself: requests must name this machine as Host, and anything that
+changes something must carry an `X-Atlas` header, which a page from another site cannot add.
+
 ## MCP
 
 ```powershell
@@ -113,7 +133,7 @@ See [`atlas.example.toml`](atlas.example.toml). Keep `atlas.toml` out of git: it
 cargo test
 ```
 
-The tests build a throwaway git repo with a clean cherry-pick, a conflicting replay, a missing change, a release-only fix, a variant-only change and an environment pinned to a tag, then check every status, the compare lists, port plans, incremental indexing, search, CSV import and the Azure DevOps title fetch (against a local stand-in server). On the same repo they drive the MCP server line by line (every method and tool, and its errors), call every web route in-process, and run `enrich` with a stand-in for Claude: batching, halving after unusable replies, the cache that survives a rebuild, and reading the CLI's reply.
+The tests build a throwaway git repo with a clean cherry-pick, a conflicting replay, a missing change, a release-only fix, a variant-only change and an environment pinned to a tag, then check every status, the compare lists, port plans, incremental indexing, search, CSV import and the Azure DevOps title fetch (against a local stand-in server). On the same repo they drive the MCP server line by line (every method and tool, and its errors), call every web route in-process (the Settings routes and the local-only guard included), check the visual config edits against comments and layout and the twin check against merged, replayed and unrelated lines, and run `enrich` with a stand-in for Claude: batching, halving after unusable replies, the cache that survives a rebuild, and reading the CLI's reply.
 
 ## Development
 
