@@ -151,10 +151,11 @@ async fn import_adds_titles_and_respects_running_jobs() {
     assert!(!state.job.lock().unwrap().running, "a failed import frees the job slot");
 
     // While a job runs, nothing else starts.
-    *state.job.lock().unwrap() = Job { running: true, kind: "index".into(), message: "indexing demo".into() };
+    assert!(state.job.lock().unwrap().start("index", "indexing demo"));
     let r = send(&app, "POST", "/api/import?repo=demo", csv).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);
     assert!(r.json()["error"].as_str().unwrap().contains("a job is running (index)"));
+    assert!(state.job.lock().unwrap().log.back().unwrap().message.contains("import refused"), "a refusal is logged");
     let r = send(&app, "POST", "/api/index?fetch=false", "").await.json();
     assert_eq!(r["started"], false);
     let r = send(&app, "POST", "/api/enrich?limit=5", "").await.json();
@@ -234,4 +235,38 @@ async fn settings_save_puts_the_config_in_force() {
     assert_eq!(check["ok"], false);
     let rel = json!({ "path": f.repo.to_string_lossy(), "a": "main", "b": "main" });
     assert_eq!(send(&app, "POST", "/api/settings/relation", &rel.to_string()).await.json()["verdict"], "same");
+}
+
+#[test]
+fn the_job_log_keeps_steps_and_outcomes_and_is_capped() {
+    let mut job = Job::default();
+    assert!(job.start("index", "fetching"));
+    assert!(!job.start("enrich", "starting"), "one job at a time");
+    job.step("indexing demo");
+    job.note("index", "error", "environment PROD does not resolve");
+    assert_eq!(job.message, "indexing demo");
+    job.finish(Ok("demo: 2 branches".into()));
+    assert!(!job.running && job.ok && job.ended >= job.started);
+    assert_eq!(job.message, "demo: 2 branches");
+    let levels: Vec<_> = job.log.iter().map(|l| (l.kind.as_str(), l.level)).collect();
+    assert_eq!(levels, [("index", "info"), ("index", "info"), ("index", "error"), ("index", "ok")]);
+    assert!(job.log.back().unwrap().message.starts_with("demo: 2 branches ("), "the outcome says how long it took");
+    job.note("index", "info", "same line");
+    job.running = true;
+    job.finish(Ok("same line".into()));
+    assert!(
+        job.log.back().unwrap().message.starts_with("done ("),
+        "an outcome that repeats the last line is not logged twice"
+    );
+
+    assert!(job.start("enrich", "starting"));
+    job.finish(Err("enrich failed: no claude".into()));
+    assert!(!job.ok);
+    assert_eq!(job.log.back().unwrap().level, "error");
+
+    for i in 0..Job::LOG_CAP + 10 {
+        job.note("settings", "info", &format!("line {i}"));
+    }
+    assert_eq!(job.log.len(), Job::LOG_CAP);
+    assert_eq!(job.log.back().unwrap().message, format!("line {}", Job::LOG_CAP + 9));
 }

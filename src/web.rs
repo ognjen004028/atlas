@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use rust_embed::RustEmbed;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -48,11 +49,88 @@ impl AppState {
     }
 }
 
+/// The one background job (index, enrich or import) and a log of the steps of it and the jobs before it.
 #[derive(Default, Clone, serde::Serialize)]
 pub struct Job {
     pub running: bool,
     pub kind: String,
+    /// The latest step, or the outcome once the job has ended.
     pub message: String,
+    /// Unix seconds; `ended` is 0 while the job runs.
+    pub started: i64,
+    pub ended: i64,
+    /// Whether the last job that ended went well.
+    pub ok: bool,
+    /// Oldest first, at most `Job::LOG_CAP` lines.
+    pub log: VecDeque<LogLine>,
+}
+
+#[derive(Clone, serde::Serialize)]
+pub struct LogLine {
+    pub time: i64,
+    pub kind: String,
+    /// info, ok or error
+    pub level: &'static str,
+    pub message: String,
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+impl Job {
+    pub const LOG_CAP: usize = 200;
+
+    /// Takes the job slot for `kind`; false when another job holds it.
+    pub fn start(&mut self, kind: &str, message: &str) -> bool {
+        if self.running {
+            return false;
+        }
+        self.running = true;
+        self.kind = kind.into();
+        self.started = now();
+        self.ended = 0;
+        self.ok = false;
+        self.step(message);
+        true
+    }
+
+    /// The job's next step: shown as its message and logged.
+    pub fn step(&mut self, message: &str) {
+        self.message = message.into();
+        let kind = self.kind.clone();
+        self.push(&kind, "info", message);
+    }
+
+    /// A line for the log only, e.g. one repo's result, or something that happened outside a job.
+    pub fn note(&mut self, kind: &str, level: &'static str, message: &str) {
+        self.push(kind, level, message);
+    }
+
+    /// Ends the job with its outcome, and logs how long it took.
+    pub fn finish(&mut self, outcome: Result<String, String>) {
+        self.running = false;
+        self.ended = now();
+        self.ok = outcome.is_ok();
+        let took = self.ended - self.started;
+        let (level, message) = match outcome {
+            Ok(m) => ("ok", m),
+            Err(m) => ("error", m),
+        };
+        // One repo's result is already logged as the job's last line: then the outcome need not repeat it.
+        let repeat = self.log.back().is_some_and(|l| l.message == message);
+        let line = if repeat { format!("done ({took}s)") } else { format!("{message} ({took}s)") };
+        self.message = message;
+        let kind = self.kind.clone();
+        self.push(&kind, level, &line);
+    }
+
+    fn push(&mut self, kind: &str, level: &'static str, message: &str) {
+        if self.log.len() == Self::LOG_CAP {
+            self.log.pop_front();
+        }
+        self.log.push_back(LogLine { time: now(), kind: kind.into(), level, message: message.into() });
+    }
 }
 
 type S = State<Arc<AppState>>;
@@ -260,10 +338,11 @@ async fn import(State(s): S, Query(q): Query<ImportQ>, body: String) -> ApiResul
     // Import rebuilds the repo's changes: never while an index or enrich job is running.
     {
         let mut job = s.job.lock().unwrap();
-        if job.running {
-            return Err(anyhow!("a job is running ({}); import when it is done", job.kind).into());
+        if !job.start("import", &format!("importing work item titles into {}", q.repo)) {
+            let kind = job.kind.clone();
+            job.note("import", "error", &format!("import refused: a job is running ({kind})"));
+            return Err(anyhow!("a job is running ({kind}); import when it is done").into());
         }
-        *job = Job { running: true, kind: "import".into(), message: "importing work item titles".into() };
     }
     let s2 = s.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Value> {
@@ -278,12 +357,10 @@ async fn import(State(s): S, Query(q): Query<ImportQ>, body: String) -> ApiResul
     .await
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
-    let mut job = s.job.lock().unwrap();
-    job.running = false;
-    job.message = match &result {
-        Ok(v) => format!("{} work item titles imported", v["imported"]),
-        Err(e) => format!("import failed: {e:#}"),
-    };
+    s.job.lock().unwrap().finish(match &result {
+        Ok(v) => Ok(format!("{} work item titles imported", v["imported"])),
+        Err(e) => Err(format!("import failed: {e:#}")),
+    });
     Ok(Json(result?))
 }
 
@@ -310,11 +387,9 @@ struct EnrichQ {
 }
 async fn start_enrich(State(s): S, Query(q): Query<EnrichQ>) -> ApiResult {
     {
-        let mut job = s.job.lock().unwrap();
-        if job.running {
+        if !s.job.lock().unwrap().start("enrich", &format!("describing up to {} changes", q.limit.unwrap_or(200))) {
             return Ok(Json(json!({ "started": false, "reason": "a job is already running" })));
         }
-        *job = Job { running: true, kind: "enrich".into(), message: "starting".into() };
     }
     let st = s.clone();
     let limit = q.limit.unwrap_or(200);
@@ -322,31 +397,21 @@ async fn start_enrich(State(s): S, Query(q): Query<EnrichQ>) -> ApiResult {
         let cfg = st.cfg();
         let result = db::open(&cfg.db).and_then(|conn| {
             enrich::run(&conn, &cfg, limit, |done, _| {
-                st.job.lock().unwrap().message = format!("{done}/{limit} changes described");
+                st.job.lock().unwrap().step(&format!("{done}/{limit} changes described"));
             })
         });
-        let mut job = st.job.lock().unwrap();
-        job.running = false;
-        job.message = match result {
-            Ok(n) => format!("described {n} changes"),
-            Err(e) => format!("enrich failed: {e:#}"),
-        };
+        st.job.lock().unwrap().finish(match result {
+            Ok(n) => Ok(format!("described {n} changes")),
+            Err(e) => Err(format!("enrich failed: {e:#}")),
+        });
     });
     Ok(Json(json!({ "started": true })))
 }
 
 /// Starts indexing every repo in the background; false when another job is running.
 fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
-    {
-        let mut job = st.job.lock().unwrap();
-        if job.running {
-            return false;
-        }
-        *job = Job {
-            running: true,
-            kind: "index".into(),
-            message: if fetch { "fetching".into() } else { "indexing".into() },
-        };
+    if !st.job.lock().unwrap().start("index", if fetch { "fetching" } else { "indexing" }) {
+        return false;
     }
     tokio::task::spawn_blocking(move || {
         let cfg = st.cfg();
@@ -354,32 +419,37 @@ fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
         let result: Result<()> = (|| {
             let mut conn = db::open(&cfg.db)?;
             for repo in &cfg.repos {
-                st.job.lock().unwrap().message = format!("indexing {}", repo.name);
+                let step = if fetch { "fetching and indexing" } else { "indexing" };
+                st.job.lock().unwrap().step(&format!("{step} {}", repo.name));
                 let s = index::index_repo(&mut conn, repo, &cfg.since, fetch)?;
-                msgs.push(format!(
+                let line = format!(
                     "{}: {} branches ({} moved), {} new commits, {} changes",
                     repo.name, s.branches, s.branches_changed, s.new_commits, s.changes
-                ));
+                );
+                st.job.lock().unwrap().note("index", "info", &line);
+                msgs.push(line);
                 for e in &s.unresolved_envs {
-                    msgs.push(format!("environment {e} does not resolve"));
+                    let line = format!("environment {e} does not resolve");
+                    st.job.lock().unwrap().note("index", "error", &line);
+                    msgs.push(line);
                 }
                 // Titles for new work items, when Azure DevOps is configured and reachable.
                 if fetch && repo.work_item_api.is_some() {
-                    st.job.lock().unwrap().message = format!("work item titles for {}", repo.name);
-                    match workitems::fetch_titles(&mut conn, repo, 2000) {
-                        Ok(n) => msgs.push(format!("{n} work item titles")),
-                        Err(e) => msgs.push(format!("work item titles: {e:#}")),
-                    }
+                    st.job.lock().unwrap().step(&format!("work item titles for {}", repo.name));
+                    let (level, line) = match workitems::fetch_titles(&mut conn, repo, 2000) {
+                        Ok(n) => ("info", format!("{n} work item titles")),
+                        Err(e) => ("error", format!("work item titles: {e:#}")),
+                    };
+                    st.job.lock().unwrap().note("index", level, &line);
+                    msgs.push(line);
                 }
             }
             Ok(())
         })();
-        let mut job = st.job.lock().unwrap();
-        job.running = false;
-        job.message = match result {
-            Ok(()) => msgs.join("; "),
-            Err(e) => format!("index failed: {e:#}"),
-        };
+        st.job.lock().unwrap().finish(match result {
+            Ok(()) => Ok(msgs.join("; ")),
+            Err(e) => Err(format!("index failed: {e:#}")),
+        });
     });
     true
 }
@@ -487,6 +557,7 @@ async fn settings_save(State(s): S, Json(r): Json<SaveReq>) -> ApiResult {
     })
     .await??;
     let mut v = saved?;
+    s.job.lock().unwrap().note("settings", "ok", "atlas.toml saved and in force");
     v["indexing"] = json!(spawn_index(s.clone(), false));
     if v["url"].is_string() {
         // Answer first, then move: the page follows to the new port.

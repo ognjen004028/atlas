@@ -23,7 +23,14 @@
     <button id="btn-enrich" title="Have Claude describe changes so search finds them by meaning">Describe</button>
   </div>
 </header>
-<div id="job" hidden></div>
+<div id="job" hidden>
+  <div class="job-bar">
+    <span class="job-state" aria-hidden="true"></span>
+    <button id="job-toggle" aria-expanded="false" aria-controls="job-log" title="Show the steps of this job and the ones before it"><span id="job-msg"></span><span id="job-time"></span></button>
+    <button id="job-close" title="Hide until the next job" aria-label="Hide">×</button>
+  </div>
+  <ol id="job-log" hidden></ol>
+</div>
 
 <main>
   <section id="tab-search">

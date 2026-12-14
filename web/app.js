@@ -256,6 +256,39 @@ $('#repo').addEventListener('change', () => {
   if (!$('#tab-matrix').hidden) loadMatrix();
 });
 
+// The job bar: the latest step with a spinner while a job runs, then done or failed. It opens to the step log, which
+// the server keeps for this job and the ones before it. Hiding it lasts until the next job starts.
+let lastJob = null;
+const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const secs = (n) => (n < 60 ? `${n}s` : `${Math.floor(n / 60)}m ${n % 60}s`);
+function renderJob(job) {
+  lastJob = job;
+  const box = $('#job');
+  const hidden = localStorage.getItem('atlas.job.hidden') === String(job.started);
+  box.hidden = !job.message || (!job.running && hidden);
+  box.className = job.running ? 'running' : job.ok ? 'ok' : 'err';
+  $('#job-msg').textContent = job.message;
+  const took = job.running ? Math.max(0, Math.round(Date.now() / 1000) - job.started) : job.ended - job.started;
+  $('#job-time').textContent = job.started ? (job.running ? secs(took) : `took ${secs(took)}`) : '';
+  $('#job-close').hidden = job.running;
+  const log = $('#job-log');
+  const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  log.innerHTML = (job.log || [])
+    .map((l) => `<li class="lvl-${esc(l.level)}"><time>${clock(l.time)}</time><span class="k">${esc(l.kind)}</span>${esc(l.message)}</li>`)
+    .join('');
+  if (atEnd) log.scrollTop = log.scrollHeight;
+}
+$('#job-toggle').addEventListener('click', () => {
+  const open = $('#job-log').hidden;
+  $('#job-log').hidden = !open;
+  $('#job-toggle').setAttribute('aria-expanded', open);
+  if (open) $('#job-log').scrollTop = $('#job-log').scrollHeight;
+});
+$('#job-close').addEventListener('click', () => {
+  if (lastJob) localStorage.setItem('atlas.job.hidden', String(lastJob.started));
+  $('#job').hidden = true;
+});
+
 let polling = false;
 async function pollJob() {
   if (polling) return;
@@ -265,9 +298,7 @@ async function pollJob() {
       const s = await api('/api/status');
       $('#btn-enrich').textContent = s.enrich_pending ? `Describe (${s.enrich_pending})` : 'Describe';
       $('#btn-enrich').disabled = !s.claude;
-      const box = $('#job');
-      box.hidden = !s.job.message;
-      box.textContent = (s.job.running ? '⟳ ' : '') + s.job.message;
+      renderJob(s.job);
       if (!s.job.running) break;
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -285,15 +316,13 @@ $('#csv').addEventListener('change', async () => {
   const file = $('#csv').files[0];
   if (!file) return;
   const repo = $('#repo').value || (repos[0] && repos[0].name);
-  const box = $('#job');
-  box.hidden = false;
-  try {
-    const r = await api(`/api/import?repo=${encodeURIComponent(repo)}`, { method: 'POST', body: await file.text() });
-    box.textContent = `${r.imported} work item titles imported into ${repo}`;
-  } catch (e) {
-    box.textContent = `import failed: ${e.message}`;
-  }
+  const body = await file.text();
   $('#csv').value = '';
+  const sent = api(`/api/import?repo=${encodeURIComponent(repo)}`, { method: 'POST', body });
+  setTimeout(pollJob, 100);
+  // The outcome, or why it was refused, lands in the job log.
+  await sent.catch(() => {});
+  await pollJob();
   runSearch();
 });
 $('#btn-enrich').addEventListener('click', async () => {
