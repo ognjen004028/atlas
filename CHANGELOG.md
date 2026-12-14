@@ -2,6 +2,18 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.1.1] - 2026-12-14
+
+### Added
+- The LICENSE file (the atlas Source-Available License), also packed into the release zip.
+
+### Changed
+- The help text and the MCP tool descriptions talk about your repos rather than a company's.
+- The README's install and release steps describe a public repository, with releases merged through pull requests.
+
+### Fixed
+- The tests no longer fail now and then when a cherry-pick lands in the same second as its original commit.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

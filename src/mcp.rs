@@ -12,7 +12,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "find_feature",
-            "description": "Search the company's git history for a feature or fix by meaning (title, Claude-written summary, bilingual keywords, file paths). Returns change cards with which tracked branches have it. Use before implementing something that may already exist in another project or release line.",
+            "description": "Search the indexed git history for a feature or fix by meaning (title, Claude-written summary, bilingual keywords, file paths). Returns change cards with which tracked branches have it. Use before implementing something that may already exist in another project or release line.",
             "inputSchema": { "type": "object", "properties": {
                 "query": { "type": "string", "description": "What the feature does, in plain words (English or Serbian)." },
                 "repo": { "type": "string", "description": "Optional repo name from list_repos." },
