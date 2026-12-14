@@ -14,7 +14,7 @@ mod tests;
 use anyhow::{Result, bail};
 use std::time::Instant;
 
-const USAGE: &str = "atlas: where is a feature, across the company's repos and release branches
+const USAGE: &str = "atlas: where is a feature, across your repos and release branches
 
 usage:
   atlas index [--fetch]        index tracked branches (only what moved)

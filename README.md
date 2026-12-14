@@ -133,15 +133,15 @@ workflow from `dist-workspace.toml`; whenever the config changes, regenerate it 
    grouped into `### Added`, `### Changed` and `### Fixed`. That text becomes the release notes.
 2. Set the new `version` in `Cargo.toml`, following semver: new features raise the minor number (0.3.0), fixes the
    patch number (0.2.1).
-3. Check that `cargo test` and `dist plan` are happy, commit, then create the tag and push both:
+3. Check that `cargo test` and `dist plan` are happy, then merge it into `main` through a pull request.
+4. Tag the merge commit on `main` and push the tag:
 
    ```powershell
+   git switch main
+   git pull
    git tag v0.2.1
-   git push origin main v0.2.1
+   git push origin v0.2.1
    ```
-
-The install script fetches releases anonymously, so it only works when the repository is public. While it's private,
-grab the zip from the releases page in a signed-in browser, use `gh release download`, or install with `cargo install`.
 
 ## Community
 
