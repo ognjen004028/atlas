@@ -37,6 +37,13 @@ main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 .st { font-family: var(--mono); font-size: 12px; }
 .direct { color: var(--ok); } .cp { color: var(--cp); } .partial { color: var(--part); } .missing { color: var(--miss); } .na { color: var(--dim); }
 .chip.env { border-style: dashed; font-weight: 600; }
+.chips + .chips { margin-top: 5px; }
+.chips.labelled { flex-wrap: nowrap; }
+.chips-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips-label { font: 11px var(--mono); color: var(--dim); flex: 0 0 92px; padding-top: 3px; }
+th.first, td.first { border-left: 2px solid var(--line); }
+thead tr.groups th { top: 0; text-align: left; text-transform: uppercase; letter-spacing: .06em; font-size: 10px; padding-bottom: 0; border-bottom: 0; }
+thead tr.groups + tr th { top: 22px; }
 th.env, .env-key { color: var(--accent); }
 td.cell.env { background: #1f2226; }
 .env-key { font: 600 11px var(--mono); border: 1px dashed currentColor; border-radius: 10px; padding: 0 6px; margin-left: 6px; }
