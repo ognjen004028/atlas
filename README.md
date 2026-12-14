@@ -113,7 +113,7 @@ See [`atlas.example.toml`](atlas.example.toml). Keep `atlas.toml` out of git: it
 cargo test
 ```
 
-The tests build a throwaway git repo with a clean cherry-pick, a conflicting replay, a missing change, a release-only fix, a variant-only change and an environment pinned to a tag, then check every status, the compare lists, port plans, incremental indexing, search, CSV import and the Azure DevOps title fetch (against a local stand-in server).
+The tests build a throwaway git repo with a clean cherry-pick, a conflicting replay, a missing change, a release-only fix, a variant-only change and an environment pinned to a tag, then check every status, the compare lists, port plans, incremental indexing, search, CSV import and the Azure DevOps title fetch (against a local stand-in server). On the same repo they drive the MCP server line by line (every method and tool, and its errors), call every web route in-process, and run `enrich` with a stand-in for Claude: batching, halving after unusable replies, the cache that survives a rebuild, and reading the CLI's reply.
 
 ## Development
 

@@ -9,6 +9,10 @@ use crate::{db, index, workitems};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod enrich;
+mod mcp;
+mod web;
+
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git");
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));

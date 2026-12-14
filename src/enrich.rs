@@ -48,28 +48,43 @@ fn which(name: &str) -> bool {
     c.status().is_ok_and(|s| s.success())
 }
 
-#[derive(Deserialize)]
-struct Item {
-    key: String,
-    summary: String,
-    keywords: String,
+#[derive(Debug, Deserialize)]
+pub(crate) struct Item {
+    pub key: String,
+    pub summary: String,
+    pub keywords: String,
 }
 
-struct Pending {
-    key: String,
-    title: String,
-    subjects: Vec<String>,
-    files: Vec<String>,
-    work_items: Vec<String>,
+pub(crate) struct Pending {
+    pub key: String,
+    pub title: String,
+    pub subjects: Vec<String>,
+    pub files: Vec<String>,
+    pub work_items: Vec<String>,
 }
+
+/// One request to describe a batch. Outer error: the describer could not run, which stops the run. Inner error:
+/// the reply was unusable, so the batch is asked again in halves.
+pub(crate) type Reply = Result<std::result::Result<Vec<Item>, String>>;
 
 pub fn pending_count(conn: &Connection) -> Result<i64> {
     Ok(conn.query_row("SELECT COUNT(*) FROM changes WHERE summary IS NULL", [], |r| r.get(0))?)
 }
 
 /// Enriches up to `limit` changes, newest first. Returns how many were enriched.
-pub fn run(conn: &Connection, cfg: &Config, limit: usize, mut progress: impl FnMut(usize, usize)) -> Result<usize> {
+pub fn run(conn: &Connection, cfg: &Config, limit: usize, progress: impl FnMut(usize, usize)) -> Result<usize> {
     let bin = claude_bin(cfg).context("claude CLI not found; set claude_bin in atlas.toml")?;
+    run_with(conn, cfg, limit, progress, |repo, batch| ask(&bin, &cfg.enrich_model, repo, batch))
+}
+
+/// `run` with the describer passed in, so the batching and storing can be tested without the Claude CLI.
+pub(crate) fn run_with(
+    conn: &Connection,
+    cfg: &Config,
+    limit: usize,
+    mut progress: impl FnMut(usize, usize),
+    mut describe: impl FnMut(&RepoConfig, &[Pending]) -> Reply,
+) -> Result<usize> {
     let mut done = 0usize;
     for repo in &cfg.repos {
         let Ok(rid) = conn.query_row("SELECT id FROM repos WHERE name = ?1", [&repo.name], |r| r.get::<_, i64>(0))
@@ -81,7 +96,7 @@ pub fn run(conn: &Connection, cfg: &Config, limit: usize, mut progress: impl FnM
             if batch.is_empty() {
                 break;
             }
-            let items = ask_split(&bin, &cfg.enrich_model, repo, &batch)?;
+            let items = ask_split(&mut describe, repo, &batch)?;
             let tx = conn.unchecked_transaction()?;
             let mut n = 0;
             for it in items {
@@ -156,14 +171,18 @@ fn pending(conn: &Connection, rid: i64, n: usize) -> Result<Vec<Pending>> {
 
 /// Asks for a batch; when the reply is not valid JSON, asks again in halves, down to single
 /// changes, which are skipped if they still fail. A failing CLI (sign-in, network) stops the run.
-fn ask_split(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Result<Vec<Item>> {
-    match ask(bin, model, repo, batch)? {
+fn ask_split(
+    describe: &mut impl FnMut(&RepoConfig, &[Pending]) -> Reply,
+    repo: &RepoConfig,
+    batch: &[Pending],
+) -> Result<Vec<Item>> {
+    match describe(repo, batch)? {
         Ok(items) => Ok(items),
         Err(why) if batch.len() > 1 => {
             eprintln!("  reply for {} changes was not usable ({why}); asking in halves", batch.len());
             let (a, b) = batch.split_at(batch.len() / 2);
-            let mut items = ask_split(bin, model, repo, a)?;
-            items.extend(ask_split(bin, model, repo, b)?);
+            let mut items = ask_split(describe, repo, a)?;
+            items.extend(ask_split(describe, repo, b)?);
             Ok(items)
         }
         Err(why) => {
@@ -174,12 +193,7 @@ fn ask_split(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -
 }
 
 /// Outer error: claude could not be run or reported an error. Inner error: the reply was unusable.
-fn ask(
-    bin: &PathBuf,
-    model: &str,
-    repo: &RepoConfig,
-    batch: &[Pending],
-) -> Result<std::result::Result<Vec<Item>, String>> {
+fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Reply {
     let changes: Vec<_> = batch
         .iter()
         .map(|p| json!({ "key": p.key, "title": p.title, "work_items": p.work_items, "commits": p.subjects, "files": p.files }))
@@ -223,8 +237,13 @@ fn ask(
     child.stderr.take().unwrap().read_to_string(&mut err)?;
     let status = child.wait()?;
     let _ = writer.join();
-    let envelope: Option<serde_json::Value> = serde_json::from_str(&out).ok();
-    if !status.success() || envelope.as_ref().is_some_and(|e| e["is_error"] == true) {
+    parse_reply(status.success(), &out, &err)
+}
+
+/// Reads the `claude -p --output-format json` envelope: the items when the result holds a JSON array.
+pub(crate) fn parse_reply(success: bool, out: &str, err: &str) -> Reply {
+    let envelope: Option<serde_json::Value> = serde_json::from_str(out).ok();
+    if !success || envelope.as_ref().is_some_and(|e| e["is_error"] == true) {
         let reason = envelope
             .as_ref()
             .and_then(|e| e["result"].as_str().map(str::to_string))
