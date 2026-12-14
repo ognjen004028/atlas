@@ -2,7 +2,7 @@
 name = "atlas"
 description = "Where does a feature live: search the git history by meaning and see which release branches have it"
 repository = "https://github.com/ognjen004028/atlas"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
