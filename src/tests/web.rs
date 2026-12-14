@@ -108,6 +108,18 @@ async fn api_routes_answer_with_json() {
     assert_eq!(plan["branch"], "release");
     assert_eq!(plan["commits"].as_array().unwrap().len(), 1);
 
+    // Filters: by status on a branch, with no text; a bad one is a 400.
+    let gap = get(&app, "/api/search?q=&repo=demo&has=gap%40release").await.json();
+    assert_eq!(gap.as_array().unwrap().len(), 1, "{gap}");
+    assert_eq!(gap[0]["title"], "feat: export submissions to excel");
+    let r = get(&app, "/api/search?q=&has=lost%40release").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["error"].as_str().unwrap().contains("unknown status"));
+    let m = get(&app, "/api/matrix?repo=demo&has=missing%40main&variant=hide").await.json();
+    assert_eq!(m["total"], 1);
+    let facets = get(&app, "/api/facets?repo=demo").await.json();
+    assert_eq!(facets["authors"][0], "Test");
+
     let status = get(&app, "/api/status").await.json();
     assert_eq!(status["job"]["running"], false);
     assert_eq!(status["enrich_pending"], 6);

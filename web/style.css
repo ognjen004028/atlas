@@ -54,6 +54,23 @@ main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 button.swap { padding: 4px 9px; color: var(--dim); font-size: 15px; line-height: 1.2; }
 button.swap:hover { color: var(--accent); }
 .hint { color: var(--dim); font-size: 13px; margin: 0 0 12px; }
+.filters { margin: 10px 0; font-size: 13px; }
+.fhead { display: flex; align-items: center; gap: 10px; }
+.ftoggle[aria-expanded=true] { border-color: var(--dim); }
+.fcount:not(:empty) { background: var(--accent); color: var(--bg); border-radius: 8px; padding: 0 6px; font: 600 11px var(--mono); margin-left: 4px; }
+.fsummary { color: var(--accent); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.fclear { margin-left: auto; color: var(--dim); }
+.fpanel { margin-top: 8px; border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; background: var(--panel); }
+.frow { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; flex-wrap: wrap; }
+.frow > label { flex: 0 0 100px; color: var(--dim); font-size: 12px; padding-top: 7px; }
+.frow > span { color: var(--dim); padding-top: 7px; }
+.frow input, .frow select { padding: 4px 8px; }
+.conds { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.cond { display: flex; gap: 8px; align-items: center; }
+.cond .rm, .conds .add { padding: 2px 8px; font-size: 12px; color: var(--dim); }
+.cols { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; padding-top: 5px; font: 12px var(--mono); }
+.cols label { display: flex; gap: 5px; align-items: center; white-space: nowrap; }
+.count { margin: 4px 0 0; }
 .legend { color: var(--dim); font-size: 12px; margin-bottom: 10px; display: flex; gap: 6px; align-items: center; }
 
 .card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 12px 14px; margin-top: 10px; cursor: pointer; }

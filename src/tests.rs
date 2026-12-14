@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod enrich;
+mod filters;
 mod mcp;
 mod settings;
 mod update;
@@ -168,7 +169,7 @@ fn environments_follow_their_ref() {
     let n = c["missing"].as_array().unwrap().len();
     assert_eq!(n, 2);
     // Environments are columns too, after the branches.
-    let m = query::matrix(&conn, &f.cfg, "demo", false, None, 50).unwrap();
+    let m = query::matrix(&conn, &f.cfg, "demo", false, None, 50, &query::Filter::default()).unwrap();
     assert_eq!(m["branches"], serde_json::json!(["main", "release", "PROD"]));
     assert_eq!(m["kinds"], serde_json::json!(["branch", "branch", "env"]));
 }

@@ -209,6 +209,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/search", get(search))
         .route("/api/change/{id}", get(change))
         .route("/api/matrix", get(matrix))
+        .route("/api/facets", get(facets))
         .route("/api/compare", get(compare))
         .route("/api/port", get(port_plan))
         .route("/api/import", post(import).layer(DefaultBodyLimit::max(64 << 20)))
@@ -287,16 +288,51 @@ async fn repos(State(s): S) -> ApiResult {
     Ok(Json(query::repos(&conn, &s.cfg())?))
 }
 
+/// The filters Search and the Matrix share (`query::Filter::parse` says what each takes).
+#[derive(Deserialize)]
+struct FilterQ {
+    has: Option<String>,
+    since: Option<String>,
+    before: Option<String>,
+    author: Option<String>,
+    variant: Option<String>,
+    wi_type: Option<String>,
+    wi_state: Option<String>,
+}
+impl FilterQ {
+    fn parse(&self) -> Result<query::Filter> {
+        query::Filter::parse(
+            self.has.as_deref(),
+            self.since.as_deref(),
+            self.before.as_deref(),
+            self.author.as_deref(),
+            self.variant.as_deref(),
+            self.wi_type.as_deref(),
+            self.wi_state.as_deref(),
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct SearchQ {
     q: String,
     repo: Option<String>,
     limit: Option<usize>,
 }
-async fn search(State(s): S, Query(q): Query<SearchQ>) -> ApiResult {
+async fn search(State(s): S, Query(q): Query<SearchQ>, Query(f): Query<FilterQ>) -> ApiResult {
+    let f = f.parse()?;
     let conn = s.conn.lock().unwrap();
     let repo = q.repo.as_deref().filter(|r| !r.is_empty());
-    Ok(Json(query::search(&conn, &s.cfg(), &q.q, repo, q.limit.unwrap_or(30))?))
+    Ok(Json(query::search_filtered(&conn, &s.cfg(), &q.q, repo, q.limit.unwrap_or(30), &f)?))
+}
+
+#[derive(Deserialize)]
+struct FacetsQ {
+    repo: Option<String>,
+}
+async fn facets(State(s): S, Query(q): Query<FacetsQ>) -> ApiResult {
+    let conn = s.conn.lock().unwrap();
+    Ok(Json(query::facets(&conn, q.repo.as_deref().filter(|r| !r.is_empty()))?))
 }
 
 async fn change(State(s): S, Path(id): Path<i64>) -> ApiResult {
@@ -311,10 +347,12 @@ struct MatrixQ {
     q: Option<String>,
     limit: Option<usize>,
 }
-async fn matrix(State(s): S, Query(q): Query<MatrixQ>) -> ApiResult {
+async fn matrix(State(s): S, Query(q): Query<MatrixQ>, Query(f): Query<FilterQ>) -> ApiResult {
+    let f = f.parse()?;
     let conn = s.conn.lock().unwrap();
-    let filter = q.q.as_deref().filter(|x| !x.trim().is_empty());
-    Ok(Json(query::matrix(&conn, &s.cfg(), &q.repo, q.missing.unwrap_or(false), filter, q.limit.unwrap_or(300))?))
+    let text = q.q.as_deref().filter(|x| !x.trim().is_empty());
+    let (missing, limit) = (q.missing.unwrap_or(false), q.limit.unwrap_or(300));
+    Ok(Json(query::matrix(&conn, &s.cfg(), &q.repo, missing, text, limit, &f)?))
 }
 
 #[derive(Deserialize)]
