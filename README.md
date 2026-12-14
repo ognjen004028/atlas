@@ -48,8 +48,16 @@ Windows, one line in PowerShell:
 powershell -ExecutionPolicy Bypass -c "irm https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.ps1 | iex"
 ```
 
-The script copies `atlas.exe` to `%USERPROFILE%\.local\bin` and puts that folder on your PATH. If you'd rather do it
-by hand, each [release](https://github.com/ognjen004028/atlas/releases) has a zip with a `.sha256` next to it.
+Linux (x86_64 or arm64) and macOS (Apple silicon), one line in a terminal:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.sh | sh
+```
+
+Both scripts copy `atlas` to `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows) and put that folder on your PATH.
+If you'd rather do it by hand, each [release](https://github.com/ognjen004028/atlas/releases) has a zip (Windows) or
+`.tar.gz` (Linux, macOS) per platform with a `.sha256` next to it. Atlas needs `git` on the PATH, and `curl` for
+`atlas titles`.
 
 Any platform, built from the latest source (needs [Rust](https://rustup.rs)):
 
@@ -57,7 +65,7 @@ Any platform, built from the latest source (needs [Rust](https://rustup.rs)):
 cargo install --locked --git https://github.com/ognjen004028/atlas
 ```
 
-or build it yourself with `cargo build --release`. The binary is `target/release/atlas.exe`. Run `atlas version` to
+or build it yourself with `cargo build --release`. The binary is `target/release/atlas` (`atlas.exe` on Windows). Run `atlas version` to
 see what you have installed.
 
 ## Use
@@ -119,14 +127,15 @@ dist plan                          # what a release would build (cargo-dist)
 ```
 
 Every pull request and every push to `main` goes through `.github/workflows/rust.yml`: formatting and clippy (`lint`)
-and the tests (`test`) on a Windows runner, then cargo-deny for licenses, duplicate crates and sources (`deny`) and for
+and the tests (`test`) on a Windows runner, the same tests on Linux and macOS (`test-unix`), then cargo-deny for licenses, duplicate crates and sources (`deny`) and for
 security advisories (`advisories`). `lint`, `test` and `deny` must pass before a pull request can merge. Once a week
 Dependabot proposes crate and action updates.
 
 ### Releasing
 
-Releases are driven by tags. When a `v1.2.3` tag reaches GitHub, `.github/workflows/release.yml` builds the Windows
-zip, its checksum and the PowerShell installer and publishes them as a GitHub release. cargo-dist writes that
+Releases are driven by tags. When a `v1.2.3` tag reaches GitHub, `.github/workflows/release.yml` builds an archive per
+platform (Windows, Linux x86_64 and arm64, macOS on Apple silicon), their checksums and the PowerShell and shell
+installers, and publishes them as a GitHub release. cargo-dist writes that
 workflow from `dist-workspace.toml`; whenever the config changes, regenerate it with `dist generate`.
 
 1. Describe the release at the top of [CHANGELOG.md](CHANGELOG.md) under a heading like `## [0.2.1] - 2026-11-02`,

@@ -70,14 +70,14 @@ fn unusable_replies_are_asked_again_in_halves() {
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
     let bad = query::where_is(&conn, &f.cfg, "excel", None).unwrap()[0]["key"].as_str().unwrap().to_string();
 
-    let mut sizes = Vec::new();
+    let mut batches: Vec<Vec<String>> = Vec::new();
     let done = enrich::run_with(
         &conn,
         &f.cfg,
         200,
         |_, _| {},
         |_: &RepoConfig, batch: &[Pending]| -> Reply {
-            sizes.push(batch.len());
+            batches.push(batch.iter().map(|p| p.key.clone()).collect());
             if batch.iter().any(|p| p.key == bad) {
                 return Ok(Err("no JSON array in the reply".into()));
             }
@@ -86,8 +86,15 @@ fn unusable_replies_are_asked_again_in_halves() {
     )
     .unwrap();
     assert_eq!(done, 6);
-    assert_eq!(sizes[0], 6);
-    assert_eq!(*sizes.last().unwrap(), 1, "halved down to the one change that keeps failing");
+    assert_eq!(batches[0].len(), 6);
+    // Where the bad change sits in the batch (changes in the same second have no fixed order) decides which halves
+    // are asked; in the end it is asked alone, and every other change is asked for in exactly one usable batch.
+    assert!(batches.contains(&vec![bad.clone()]), "halved down to the one change that keeps failing: {batches:?}");
+    let mut good: Vec<&String> = batches.iter().filter(|b| !b.contains(&bad)).flatten().collect();
+    good.sort();
+    good.dedup();
+    assert_eq!(good.len(), 5, "{batches:?}");
+    assert_eq!(batches.iter().filter(|b| !b.contains(&bad)).map(Vec::len).sum::<usize>(), 5, "{batches:?}");
     // Every change has been handled: the bad one with an empty summary so the next run does not ask again.
     assert_eq!(enrich::pending_count(&conn).unwrap(), 0);
     let summary: String = conn.query_row("SELECT summary FROM changes WHERE key = ?1", [&bad], |r| r.get(0)).unwrap();
