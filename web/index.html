@@ -41,6 +41,8 @@
 <main>
   <section id="tab-search">
     <input id="q" type="search" placeholder="What does it do? e.g. watermark on pdf, export to excel, 123456, PR 4021" autofocus>
+    <div class="filters" id="filters-search"></div>
+    <p id="search-count" class="hint count" hidden></p>
     <div id="results"></div>
   </section>
 
@@ -49,7 +51,9 @@
       <input id="mq" type="search" placeholder="Filter changes">
       <label><input id="missing" type="checkbox"> only where something is missing</label>
     </div>
+    <div class="filters" id="filters-matrix"></div>
     <div class="legend"><span class="st direct">✓</span> on branch <span class="st cp">✓cp</span> copied <span class="st partial">◐</span> partly <span class="st missing">✗</span> missing <span class="st na">–</span> not expected (variant only) <span class="env-key">PROD</span> environment</div>
+    <p id="matrix-count" class="hint count" hidden></p>
     <div id="matrix" class="scroll"></div>
   </section>
 
@@ -112,6 +116,7 @@
   <div id="detail-body"></div>
 </aside>
 
+<datalist id="authors"></datalist>
 <script src="/assets/app.js"></script>
 </body>
 </html>

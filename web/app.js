@@ -69,21 +69,247 @@ document.querySelectorAll('nav button').forEach((b) =>
     document.querySelectorAll('main section').forEach((s) => (s.hidden = s.id !== 'tab-' + b.dataset.tab));
     if (b.dataset.tab === 'matrix') loadMatrix();
     if (b.dataset.tab === 'settings') loadSettings();
+    writeHash();
   }),
 );
+const showTab = (tab) => document.querySelector(`nav button[data-tab="${tab}"]`)?.click();
+
+// --- filters (Search and Matrix) ---
+// Each tab has its own filters; they and the tab's text live in the URL hash, so a filtered view can be bookmarked.
+// Each reads in front of a branch name: "missing on release-5".
+const WORDS = [
+  ['gap', 'missing or partly on'],
+  ['missing', 'missing on'],
+  ['partial', 'partly on'],
+  ['on', 'on'],
+  ['direct', 'original on'],
+  ['cp', 'copied to'],
+  ['na', 'not expected on'],
+];
+const FIELDS = ['since', 'before', 'author', 'variant', 'wi_type', 'wi_state'];
+const blankFilter = () => ({ has: [], since: '', before: '', author: '', variant: '', wi_type: '', wi_state: '', hide: [] });
+const F = { search: blankFilter(), matrix: blankFilter() };
+let facets = { authors: [], types: [], states: [] };
+const conds = (f) => f.has.filter(([w, b]) => w && b);
+const activeCount = (f) => conds(f).length + FIELDS.filter((k) => f[k]).length + (f.hide.length ? 1 : 0);
+
+function filterParams(tab) {
+  const f = F[tab];
+  const p = new URLSearchParams();
+  const has = conds(f).map(([w, b]) => `${w}@${b}`).join(',');
+  if (has) p.set('has', has);
+  for (const k of FIELDS) if (f[k]) p.set(k, f[k]);
+  return p;
+}
+
+// Branches and environments a condition can name: the selected repo's, or every repo's on Search with All repos.
+function targets(tab) {
+  const name = $('#repo').value || (tab === 'matrix' && repos[0] ? repos[0].name : '');
+  const seen = new Set();
+  const out = [];
+  for (const r of name ? repos.filter((x) => x.name === name) : repos) {
+    for (const b of r.branches) if (!seen.has(b) && seen.add(b)) out.push({ name: b, label: shortBranch(b) });
+    for (const e of r.environments || []) if (!seen.has(e.name) && seen.add(e.name)) out.push({ name: e.name, label: `${e.name} (environment)` });
+  }
+  // Short names that two remotes share would read the same: those show in full.
+  const n = {};
+  for (const t of out) n[t.label] = (n[t.label] || 0) + 1;
+  for (const t of out) if (n[t.label] > 1) t.label = t.name;
+  return out;
+}
+
+function summary(tab) {
+  const f = F[tab];
+  const word = (w) => (WORDS.find((x) => x[0] === w) || [w, w])[1];
+  const label = (b) => (targets(tab).find((t) => t.name === b) || { label: b }).label;
+  return [
+    ...conds(f).map(([w, b]) => `${word(w)} ${label(b)}`),
+    f.since && `since ${f.since}`,
+    f.before && `until ${f.before}`,
+    f.author && `by ${f.author}`,
+    f.variant === 'hide' && 'variant-only hidden',
+    f.variant === 'only' && 'variant-only',
+    f.wi_type,
+    f.wi_state,
+    f.hide.length && `${f.hide.length} column${f.hide.length > 1 ? 's' : ''} hidden`,
+  ].filter(Boolean);
+}
+
+function renderHead(tab) {
+  const box = $(`#filters-${tab}`);
+  const n = activeCount(F[tab]);
+  box.querySelector('.fcount').textContent = n ? String(n) : '';
+  box.querySelector('.fsummary').textContent = summary(tab).join(' · ');
+  box.querySelector('.fclear').hidden = !n;
+}
+
+function renderFilters(tab) {
+  const box = $(`#filters-${tab}`);
+  const f = F[tab];
+  const open = box.querySelector('.fpanel') ? !box.querySelector('.fpanel').hidden : false;
+  const opts = (list, cur, blank) =>
+    (blank != null ? `<option value="">${esc(blank)}</option>` : '') +
+    list.map(([v, l]) => `<option value="${esc(v)}"${v === cur ? ' selected' : ''}>${esc(l)}</option>`).join('');
+  const tg = targets(tab).map((t) => [t.name, t.label]);
+  if (!f.has.length) f.has.push(['gap', '']);
+  const rows = f.has
+    .map(
+      ([w, b], i) => `<div class="cond" data-i="${i}">
+        <select data-c="w" aria-label="Status">${opts(WORDS, w)}</select>
+        <select data-c="b" aria-label="Branch or environment">${opts(tg, b, 'any branch or environment…')}</select>
+        <button class="rm" data-rm="${i}" title="Remove this condition" aria-label="Remove">×</button>
+      </div>`,
+    )
+    .join('');
+  const pick = (k, list, blank) => `<select data-k="${k}">${opts(list.map((x) => [x, x]), f[k], blank)}</select>`;
+  const cols =
+    tab === 'matrix'
+      ? `<div class="frow"><label>Columns</label><div class="cols">${tg
+          .map(([v, l]) => `<label><input type="checkbox" data-col="${esc(v)}"${f.hide.includes(v) ? '' : ' checked'}> ${esc(l)}</label>`)
+          .join('')}</div></div>`
+      : '';
+  box.innerHTML = `
+    <div class="fhead">
+      <button class="ftoggle" aria-expanded="${open}">Filters <span class="fcount"></span></button>
+      <span class="fsummary"></span>
+      <button class="fclear" title="Remove every filter">Clear filters</button>
+    </div>
+    <div class="fpanel"${open ? '' : ' hidden'}>
+      <div class="frow"><label>Status</label><div class="conds">${rows}<button class="add" title="Every condition must hold">+ condition</button></div></div>
+      <div class="frow"><label>Last change</label><input type="date" data-k="since" value="${esc(f.since)}" aria-label="Since"><span>to</span><input type="date" data-k="before" value="${esc(f.before)}" aria-label="Until"></div>
+      <div class="frow"><label>Author</label><input data-k="author" list="authors" value="${esc(f.author)}" placeholder="Part of a name"></div>
+      <div class="frow"><label>Variant only</label><select data-k="variant">${opts(
+        [
+          ['hide', 'hide'],
+          ['only', 'only these'],
+        ],
+        f.variant,
+        'show',
+      )}</select></div>
+      ${facets.types.length || facets.states.length ? `<div class="frow"><label>Work item</label>${pick('wi_type', facets.types, 'any type')}${pick('wi_state', facets.states, 'any state')}</div>` : ''}
+      ${cols}
+    </div>`;
+  renderHead(tab);
+}
+
+let filterTimer;
+function applyFilters(tab, now) {
+  renderHead(tab);
+  writeHash();
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(tab === 'matrix' ? loadMatrix : runSearch, now ? 0 : 250);
+}
+
+for (const tab of ['search', 'matrix']) {
+  const box = $(`#filters-${tab}`);
+  box.addEventListener('click', (e) => {
+    const f = F[tab];
+    if (e.target.closest('.ftoggle')) {
+      const p = box.querySelector('.fpanel');
+      p.hidden = !p.hidden;
+      box.querySelector('.ftoggle').setAttribute('aria-expanded', !p.hidden);
+    } else if (e.target.closest('.add')) {
+      f.has.push(['gap', '']);
+      renderFilters(tab);
+    } else if (e.target.closest('[data-rm]')) {
+      f.has.splice(+e.target.closest('[data-rm]').dataset.rm, 1);
+      renderFilters(tab);
+      applyFilters(tab, true);
+    } else if (e.target.closest('.fclear')) {
+      F[tab] = blankFilter();
+      renderFilters(tab);
+      applyFilters(tab, true);
+    }
+  });
+  const onEdit = (e) => {
+    const f = F[tab];
+    const t = e.target;
+    if (t.dataset.k) f[t.dataset.k] = t.value.trim();
+    else if (t.dataset.c) f.has[+t.closest('.cond').dataset.i][t.dataset.c === 'w' ? 0 : 1] = t.value;
+    else if (t.dataset.col) f.hide = t.checked ? f.hide.filter((c) => c !== t.dataset.col) : [...f.hide, t.dataset.col];
+    else return;
+    applyFilters(tab, e.type === 'change');
+  };
+  box.addEventListener('change', onEdit);
+  box.addEventListener('input', (e) => e.target.dataset.k === 'author' && onEdit(e));
+}
+
+async function loadFacets() {
+  try {
+    facets = await api(`/api/facets?repo=${encodeURIComponent($('#repo').value)}`);
+  } catch {
+    facets = { authors: [], types: [], states: [] };
+  }
+  $('#authors').innerHTML = facets.authors.map((a) => `<option value="${esc(a)}">`).join('');
+  renderFilters('search');
+  renderFilters('matrix');
+}
+
+function writeHash() {
+  const on = document.querySelector('nav button.on')?.dataset.tab || 'search';
+  if (on !== 'search' && on !== 'matrix') return history.replaceState(null, '', `#${on}`);
+  const p = filterParams(on);
+  if (on === 'search' && $('#q').value.trim()) p.set('q', $('#q').value.trim());
+  if (on === 'matrix') {
+    if ($('#mq').value.trim()) p.set('q', $('#mq').value.trim());
+    if ($('#missing').checked) p.set('missing', '1');
+    if (F.matrix.hide.length) p.set('hide', F.matrix.hide.join(','));
+  }
+  if ($('#repo').value) p.set('repo', $('#repo').value);
+  const s = p.toString();
+  history.replaceState(null, '', `#${on}${s ? '?' + s : ''}`);
+}
+
+// Restores a bookmarked view: the tab, its text and filters, and the repo.
+function readHash() {
+  const [tab, qs] = location.hash.slice(1).split('?');
+  if (!tab) return;
+  const p = new URLSearchParams(qs || '');
+  if (tab === 'search' || tab === 'matrix') {
+    const f = blankFilter();
+    f.has = (p.get('has') || '').split(',').filter((c) => c.includes('@')).map((c) => [c.slice(0, c.indexOf('@')), c.slice(c.indexOf('@') + 1)]);
+    for (const k of FIELDS) f[k] = p.get(k) || '';
+    f.hide = (p.get('hide') || '').split(',').filter(Boolean);
+    F[tab] = f;
+    renderFilters(tab);
+    if (tab === 'search') $('#q').value = p.get('q') || '';
+    else {
+      $('#mq').value = p.get('q') || '';
+      $('#missing').checked = p.get('missing') === '1';
+    }
+    if (p.get('repo') && repos.some((r) => r.name === p.get('repo'))) {
+      $('#repo').value = p.get('repo');
+      fillBranches();
+    }
+  }
+  showTab(tab);
+  if (tab === 'search') runSearch();
+}
 
 // --- search ---
 let searchTimer;
 $('#q').addEventListener('input', () => {
   clearTimeout(searchTimer);
-  searchTimer = setTimeout(runSearch, 180);
+  searchTimer = setTimeout(() => {
+    runSearch();
+    writeHash();
+  }, 180);
 });
+const SEARCH_LIMIT = 50;
 async function runSearch() {
   const q = $('#q').value.trim();
-  if (!q) return ($('#results').innerHTML = '');
+  const count = $('#search-count');
+  count.hidden = true;
+  if (!q && !activeCount(F.search)) return ($('#results').innerHTML = '');
   try {
-    const res = await api(`/api/search?q=${encodeURIComponent(q)}&repo=${encodeURIComponent($('#repo').value)}`);
+    const p = filterParams('search');
+    p.set('q', q);
+    p.set('repo', $('#repo').value);
+    p.set('limit', SEARCH_LIMIT);
+    const res = await api(`/api/search?${p}`);
     $('#results').innerHTML = res.length ? res.map(card).join('') : '<p class="empty">Nothing found.</p>';
+    count.hidden = !res.length;
+    count.textContent = res.length >= SEARCH_LIMIT ? `The first ${res.length} results: narrow the search or filters for the rest.` : `${res.length} result${res.length > 1 ? 's' : ''}`;
   } catch (e) {
     $('#results').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
@@ -150,28 +376,46 @@ document.addEventListener('keydown', (e) => e.key === 'Escape' && ($('#detail').
 let matrixTimer;
 $('#mq').addEventListener('input', () => {
   clearTimeout(matrixTimer);
-  matrixTimer = setTimeout(loadMatrix, 200);
+  matrixTimer = setTimeout(() => {
+    loadMatrix();
+    writeHash();
+  }, 200);
 });
-$('#missing').addEventListener('change', loadMatrix);
+$('#missing').addEventListener('change', () => {
+  loadMatrix();
+  writeHash();
+});
 async function loadMatrix() {
   const repo = $('#repo').value || (repos[0] && repos[0].name);
   if (!repo) return;
   try {
-    const m = await api(`/api/matrix?repo=${encodeURIComponent(repo)}&missing=${$('#missing').checked}&q=${encodeURIComponent($('#mq').value)}`);
+    const p = filterParams('matrix');
+    p.set('repo', repo);
+    p.set('missing', $('#missing').checked);
+    p.set('q', $('#mq').value);
+    const m = await api(`/api/matrix?${p}`);
     const env = (i) => m.kinds && m.kinds[i] === 'env';
-    // Environments come after the branches; when there are any, a header row groups the two and a rule splits them.
-    const nEnv = m.branches.filter((_, i) => env(i)).length;
-    const nBr = m.branches.length - nEnv;
-    const first = (i) => (env(i) && i === nBr ? ' first' : '');
+    // Hidden columns are left out here; the server still checks conditions on them.
+    const shown = m.branches.map((b, i) => i).filter((i) => !F.matrix.hide.includes(m.branches[i]));
+    const count = $('#matrix-count');
+    count.hidden = false;
+    count.textContent = m.total > m.rows.length ? `The newest ${m.rows.length} of ${m.total} changes` : `${m.total} change${m.total === 1 ? '' : 's'}`;
+    // Environments come after the branches; when any are shown, a header row groups the two and a rule splits them.
+    const nEnv = shown.filter(env).length;
+    const nBr = shown.length - nEnv;
+    const firstEnv = shown.find(env);
+    const first = (i) => (i === firstEnv ? ' first' : '');
     const groups = nEnv
       ? `<tr class="groups"><th colspan="2"></th>${nBr ? `<th colspan="${nBr}">branches</th>` : ''}<th colspan="${nEnv}" class="env first">environments</th></tr>`
       : '';
-    $('#matrix').innerHTML = `<table><thead>${groups}<tr><th>change</th><th>title</th>${m.branches
-      .map((b, i) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}${first(i)}">${esc(env(i) ? b : shortBranch(b))}</th>`)
+    $('#matrix').innerHTML = `<table><thead>${groups}<tr><th>change</th><th>title</th>${shown
+      .map((i) => [m.branches[i], i])
+      .map(([b, i]) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}${first(i)}">${esc(env(i) ? b : shortBranch(b))}</th>`)
       .join('')}</tr></thead><tbody>${m.rows
       .map(
-        (r) => `<tr data-id="${r.id}"><td class="key">${esc(r.key)}</td><td class="title" title="${esc(r.title)}">${esc(r.title)}</td>${r.cells
-          .map((s, i) => `<td class="cell ${s}${env(i) ? ' env' : ''}${first(i)}" title="${WORD[s]}">${MARK[s]}</td>`)
+        (r) => `<tr data-id="${r.id}"><td class="key">${esc(r.key)}</td><td class="title" title="${esc(r.title)}">${esc(r.title)}</td>${shown
+          .map((i) => [r.cells[i], i])
+          .map(([s, i]) => `<td class="cell ${s}${env(i) ? ' env' : ''}${first(i)}" title="${WORD[s]}">${MARK[s]}</td>`)
           .join('')}</tr>`,
       )
       .join('')}</tbody></table>`;
@@ -252,6 +496,8 @@ function fillBranches() {
 }
 $('#repo').addEventListener('change', () => {
   fillBranches();
+  loadFacets();
+  writeHash();
   runSearch();
   if (!$('#tab-matrix').hidden) loadMatrix();
 });
@@ -630,7 +876,10 @@ window.addEventListener('beforeunload', (e) => {
   if (set.loaded && ed.value !== set.base) e.preventDefault();
 });
 
-loadRepos().then(pollJob);
+loadRepos()
+  .then(loadFacets)
+  .then(readHash)
+  .then(pollJob);
 // After a save that moved Atlas to another port, come back to Settings.
 if (location.hash === '#settings') {
   history.replaceState(null, '', '/');

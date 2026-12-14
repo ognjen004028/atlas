@@ -98,6 +98,19 @@ Indexing is incremental: only branches whose tip moved are re-read, and only com
 
 `enrich` runs `claude -p` with no tools and no session saved, 20 changes per call. Results are cached per change key, so they survive re-indexing. It needs a signed-in Claude CLI: run `claude auth login` once, or `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`.
 
+## Filters
+
+*Search* and *Matrix* share a filter panel. Every condition must hold:
+
+- **Status on a branch or environment**, as many as you like: *missing or partly on* `release-5`, *on* `PROD`,
+  *copied to*, *not expected on* and so on.
+- **Last change** between two days, **author** (part of a name), **variant-only** changes shown, hidden or alone, and
+  **work item type and state** once titles are imported.
+- **Columns** (Matrix): hide branches and environments you don't need to see.
+
+With filters, Search works without any text too, listing what passes, newest first. The tab, its text and its filters
+are kept in the URL, so a filtered view can be bookmarked or shared. *Clear filters* removes them all.
+
 ## Settings
 
 The web UI's *Settings* tab edits `atlas.toml` in two ways that stay in step:

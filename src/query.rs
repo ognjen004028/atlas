@@ -4,6 +4,7 @@ use crate::config::{Config, RepoConfig};
 use crate::git;
 use crate::index::normalize_subject;
 use anyhow::{Context, Result, bail};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, params, params_from_iter};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -55,6 +56,194 @@ impl Branch {
     fn is_base_line(&self, rc: Option<&RepoConfig>) -> bool {
         rc.is_some_and(|c| c.is_base_line(&self.name) || self.git_ref.as_deref().is_some_and(|r| c.is_base_line(r)))
     }
+}
+
+/// Narrows search and the matrix. The SQL parts (dates, author, variant-only, work item type and state) are applied in
+/// the query; the status conditions after presence is known. Every condition must hold.
+#[derive(Default, Debug)]
+pub struct Filter {
+    /// (branch or environment name, the statuses that pass)
+    pub has: Vec<(String, Vec<Status>)>,
+    /// Unix seconds: the change's last commit at or after `since`, at or before `before`.
+    pub since: Option<i64>,
+    pub before: Option<i64>,
+    /// Part of a commit author's name, any case.
+    pub author: Option<String>,
+    /// Some(false) leaves variant-only changes out, Some(true) keeps only them.
+    pub variant: Option<bool>,
+    pub wi_type: Option<String>,
+    pub wi_state: Option<String>,
+}
+
+/// The status words a condition may use: `on` is on the branch either way, `gap` missing all or part of it.
+pub fn statuses(word: &str) -> Result<Vec<Status>> {
+    Ok(match word {
+        "on" => vec![Status::Direct, Status::Cp],
+        "direct" => vec![Status::Direct],
+        "cp" => vec![Status::Cp],
+        "partial" => vec![Status::Partial],
+        "missing" => vec![Status::Missing],
+        "gap" => vec![Status::Missing, Status::Partial],
+        "na" => vec![Status::Na],
+        _ => bail!("unknown status {word:?}: use on, direct, cp, partial, missing, gap or na"),
+    })
+}
+
+/// Unix seconds at the start of a `YYYY-MM-DD` day, UTC.
+pub fn day_start(date: &str) -> Result<i64> {
+    let parts: Vec<i64> = date
+        .trim()
+        .split('-')
+        .map(|p| p.parse::<i64>())
+        .collect::<Result<_, _>>()
+        .map_err(|_| anyhow::anyhow!("bad date {date:?}: use YYYY-MM-DD"))?;
+    let [y, m, d] = parts[..] else { bail!("bad date {date:?}: use YYYY-MM-DD") };
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        bail!("bad date {date:?}: use YYYY-MM-DD");
+    }
+    // Days from 1970-01-01 (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Ok((era * 146_097 + doe - 719_468) * 86_400)
+}
+
+impl Filter {
+    /// From the web API's query parameters, all optional: `has` is `status@branch` conditions joined by commas,
+    /// `since` and `before` are days (YYYY-MM-DD, `before` counts the whole day), `variant` is `hide` or `only`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse(
+        has: Option<&str>,
+        since: Option<&str>,
+        before: Option<&str>,
+        author: Option<&str>,
+        variant: Option<&str>,
+        wi_type: Option<&str>,
+        wi_state: Option<&str>,
+    ) -> Result<Filter> {
+        let given = |v: Option<&str>| v.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        let mut f = Filter::default();
+        for cond in has.unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            let (word, branch) =
+                cond.split_once('@').ok_or_else(|| anyhow::anyhow!("bad condition {cond:?}: use status@branch"))?;
+            f.has.push((branch.to_string(), statuses(word)?));
+        }
+        f.since = given(since).map(|d| day_start(&d)).transpose()?;
+        f.before = given(before).map(|d| day_start(&d).map(|t| t + 86_399)).transpose()?;
+        f.author = given(author);
+        f.variant = match given(variant).as_deref() {
+            None | Some("show") => None,
+            Some("hide") => Some(false),
+            Some("only") => Some(true),
+            Some(v) => bail!("bad variant {v:?}: use show, hide or only"),
+        };
+        f.wi_type = given(wi_type);
+        f.wi_state = given(wi_state);
+        Ok(f)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.has.is_empty() && !self.has_sql()
+    }
+
+    fn has_sql(&self) -> bool {
+        self.since.is_some()
+            || self.before.is_some()
+            || self.author.is_some()
+            || self.variant.is_some()
+            || self.wi_type.is_some()
+            || self.wi_state.is_some()
+    }
+
+    /// ` AND …` over `changes ch`, with its values pushed onto `args` (for plain `?` placeholders).
+    fn sql(&self, args: &mut Vec<SqlValue>) -> String {
+        let mut s = String::new();
+        if let Some(t) = self.since {
+            s.push_str(" AND ch.last_time >= ?");
+            args.push(t.into());
+        }
+        if let Some(t) = self.before {
+            s.push_str(" AND ch.last_time <= ?");
+            args.push(t.into());
+        }
+        if let Some(a) = &self.author {
+            s.push_str(
+                " AND EXISTS (SELECT 1 FROM commits c WHERE c.change_id = ch.id AND c.author LIKE ? ESCAPE '\\')",
+            );
+            args.push(format!("%{}%", like_escape(a)).into());
+        }
+        if let Some(v) = self.variant {
+            s.push_str(if v { " AND ch.variant = 1" } else { " AND ch.variant = 0" });
+        }
+        for (col, val) in [("type", &self.wi_type), ("state", &self.wi_state)] {
+            if let Some(v) = val {
+                s.push_str(&format!(
+                    " AND EXISTS (SELECT 1 FROM work_items w WHERE w.repo = (SELECT name FROM repos WHERE id = ch.repo_id)
+                       AND ' ' || ch.work_items || ' ' LIKE '% ' || w.id || ' %' AND w.{col} = ?)"
+                ));
+                args.push(v.clone().into());
+            }
+        }
+        s
+    }
+
+    /// Whether a change's presence meets every status condition.
+    fn passes(&self, presence: Option<&Vec<Presence>>) -> bool {
+        self.has.iter().all(|(branch, ok)| {
+            presence.and_then(|p| p.iter().find(|x| &x.branch == branch)).is_some_and(|x| ok.contains(&x.status))
+        })
+    }
+
+    /// `ids` (in order) that pass the SQL part.
+    fn keep(&self, conn: &Connection, ids: Vec<i64>) -> Result<Vec<i64>> {
+        if ids.is_empty() || !self.has_sql() {
+            return Ok(ids);
+        }
+        let mut args: Vec<SqlValue> = ids.iter().map(|&i| i.into()).collect();
+        let marks = vec!["?"; ids.len()].join(",");
+        let sql = format!("SELECT ch.id FROM changes ch WHERE ch.id IN ({marks}){}", self.sql(&mut args));
+        let ok: HashSet<i64> =
+            conn.prepare(&sql)?.query_map(params_from_iter(args), |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(ids.into_iter().filter(|i| ok.contains(i)).collect())
+    }
+}
+
+fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// What the filters can choose from in a repo (or all): authors by number of commits, work item types and states.
+pub fn facets(conn: &Connection, repo: Option<&str>) -> Result<Value> {
+    let rid = match repo {
+        Some(r) => Some(repo_id(conn, r)?),
+        None => None,
+    };
+    let list = |sql: &str, arg: Option<Value>| -> Result<Vec<String>> {
+        let mut st = conn.prepare(sql)?;
+        let v: Vec<String> = match arg {
+            Some(Value::Number(n)) => st.query_map([n.as_i64()], |r| r.get(0))?.collect::<Result<_, _>>()?,
+            Some(Value::String(s)) => st.query_map([s], |r| r.get(0))?.collect::<Result<_, _>>()?,
+            _ => st.query_map([Option::<i64>::None], |r| r.get(0))?.collect::<Result<_, _>>()?,
+        };
+        Ok(v)
+    };
+    let authors = list(
+        "SELECT author FROM commits WHERE change_id IS NOT NULL AND author <> '' AND (?1 IS NULL OR repo_id = ?1)
+         GROUP BY author ORDER BY COUNT(*) DESC LIMIT 300",
+        rid.map(|r| json!(r)),
+    )?;
+    let repo_arg = repo.map(|r| json!(r));
+    let types = list(
+        "SELECT DISTINCT type FROM work_items WHERE type <> '' AND (?1 IS NULL OR repo = ?1) ORDER BY type",
+        repo_arg.clone(),
+    )?;
+    let states = list(
+        "SELECT DISTINCT state FROM work_items WHERE state <> '' AND (?1 IS NULL OR repo = ?1) ORDER BY state",
+        repo_arg,
+    )?;
+    Ok(json!({ "authors": authors, "types": types, "states": states }))
 }
 
 fn repo_cfg<'a>(cfg: &'a Config, name: &str) -> Result<&'a RepoConfig> {
@@ -294,26 +483,60 @@ fn fts_query(q: &str) -> Option<String> {
 }
 
 pub fn search(conn: &Connection, cfg: &Config, q: &str, repo: Option<&str>, limit: usize) -> Result<Value> {
+    search_filtered(conn, cfg, q, repo, limit, &Filter::default())
+}
+
+/// Search narrowed by `f`. With no text but a filter, lists what passes, newest first.
+pub fn search_filtered(
+    conn: &Connection,
+    cfg: &Config,
+    q: &str,
+    repo: Option<&str>,
+    limit: usize,
+    f: &Filter,
+) -> Result<Value> {
     let q = q.trim();
-    let mut ids: Vec<i64> = Vec::new();
+    let rid = match repo {
+        Some(r) => Some(repo_id(conn, r)?),
+        None => None,
+    };
+    // Status conditions are checked after the query, so it fetches more to choose from.
+    let fetch = if f.has.is_empty() { limit } else { 5000 };
     // Exact hits first: a work item, PR or commit.
-    ids.extend(exact(conn, q, repo)?);
-    if let Some(m) = fts_query(q) {
-        let rid = match repo {
-            Some(r) => Some(repo_id(conn, r)?),
-            None => None,
-        };
-        let mut st = conn.prepare(
-            "SELECT f.rowid FROM changes_fts f JOIN changes ch ON ch.id = f.rowid
-             WHERE changes_fts MATCH ?1 AND (?2 IS NULL OR ch.repo_id = ?2)
-             ORDER BY bm25(changes_fts, 2.0, 10.0, 6.0, 4.0, 3.0, 1.0) LIMIT ?3",
-        )?;
-        let found: Vec<i64> = st.query_map(params![m, rid, limit as i64], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut ids: Vec<i64> = f.keep(conn, exact(conn, q, repo)?)?;
+    let mut args: Vec<SqlValue> = Vec::new();
+    let found_sql = match fts_query(q) {
+        Some(m) => {
+            args.push(m.into());
+            "SELECT f.rowid FROM changes_fts f JOIN changes ch ON ch.id = f.rowid WHERE changes_fts MATCH ?"
+        }
+        None if q.is_empty() && !f.is_empty() => "SELECT ch.id FROM changes ch WHERE 1",
+        None => "",
+    };
+    if !found_sql.is_empty() {
+        let mut sql = found_sql.to_string();
+        if let Some(r) = rid {
+            sql.push_str(" AND ch.repo_id = ?");
+            args.push(r.into());
+        }
+        sql.push_str(&f.sql(&mut args));
+        sql.push_str(if q.is_empty() {
+            " ORDER BY ch.last_time DESC LIMIT ?"
+        } else {
+            " ORDER BY bm25(changes_fts, 2.0, 10.0, 6.0, 4.0, 3.0, 1.0) LIMIT ?"
+        });
+        args.push((fetch as i64).into());
+        let found: Vec<i64> =
+            conn.prepare(&sql)?.query_map(params_from_iter(args), |r| r.get(0))?.collect::<Result<_, _>>()?;
         for id in found {
             if !ids.contains(&id) {
                 ids.push(id);
             }
         }
+    }
+    if !f.has.is_empty() {
+        let pres = presence(conn, cfg, &ids)?;
+        ids.retain(|id| f.passes(pres.get(id)));
     }
     ids.truncate(limit);
     Ok(json!(card(conn, cfg, &ids)?))
@@ -395,6 +618,7 @@ pub fn change(conn: &Connection, cfg: &Config, id: i64) -> Result<Value> {
     Ok(c)
 }
 
+/// The matrix narrowed by `f`. `total` counts every row that passes, of which the first `limit` are returned.
 pub fn matrix(
     conn: &Connection,
     cfg: &Config,
@@ -402,35 +626,37 @@ pub fn matrix(
     missing_only: bool,
     q: Option<&str>,
     limit: usize,
+    f: &Filter,
 ) -> Result<Value> {
     let rid = repo_id(conn, repo)?;
     let bl = branches(conn, repo_cfg(cfg, repo).ok(), rid)?;
     let bnames: Vec<String> = bl.iter().map(|b| b.name.clone()).collect();
     let kinds: Vec<&str> = bl.iter().map(|b| b.kind.as_str()).collect();
-    let ids: Vec<i64> = match q.and_then(fts_query) {
+    let mut args: Vec<SqlValue> = Vec::new();
+    let mut sql = match q.and_then(fts_query) {
         Some(m) => {
-            let mut st = conn.prepare(
-                "SELECT ch.id FROM changes_fts f JOIN changes ch ON ch.id = f.rowid
-                 WHERE changes_fts MATCH ?1 AND ch.repo_id = ?2 ORDER BY ch.last_time DESC LIMIT 5000",
-            )?;
-            st.query_map(params![m, rid], |r| r.get(0))?.collect::<Result<_, _>>()?
+            args.push(m.into());
+            "SELECT ch.id FROM changes_fts f JOIN changes ch ON ch.id = f.rowid WHERE changes_fts MATCH ? AND ch.repo_id = ?"
         }
-        None => {
-            let mut st =
-                conn.prepare("SELECT id FROM changes WHERE repo_id = ?1 ORDER BY last_time DESC LIMIT 5000")?;
-            st.query_map([rid], |r| r.get(0))?.collect::<Result<_, _>>()?
-        }
-    };
+        None => "SELECT ch.id FROM changes ch WHERE ch.repo_id = ?",
+    }
+    .to_string();
+    args.push(rid.into());
+    sql.push_str(&f.sql(&mut args));
+    sql.push_str(" ORDER BY ch.last_time DESC LIMIT 5000");
+    let ids: Vec<i64> =
+        conn.prepare(&sql)?.query_map(params_from_iter(args), |r| r.get(0))?.collect::<Result<_, _>>()?;
     let pres = presence(conn, cfg, &ids)?;
     let mut keep = Vec::new();
+    let mut total = 0;
     for id in ids {
         let p = pres.get(&id);
         let any_gap = p.is_some_and(|v| v.iter().any(|x| x.kind == "branch" && x.status.is_gap()));
-        if !missing_only || any_gap {
-            keep.push(id);
-        }
-        if keep.len() >= limit {
-            break;
+        if (!missing_only || any_gap) && f.passes(p) {
+            total += 1;
+            if keep.len() < limit {
+                keep.push(id);
+            }
         }
     }
     let mut rows = Vec::new();
@@ -443,7 +669,7 @@ pub fn matrix(
             json!({ "id": id, "key": key, "title": title, "last_time": last, "variant": variant, "cells": cells }),
         );
     }
-    Ok(json!({ "branches": bnames, "kinds": kinds, "rows": rows }))
+    Ok(json!({ "branches": bnames, "kinds": kinds, "rows": rows, "total": total }))
 }
 
 /// What is on the first-parent line of `source` and missing on `destination`, oldest first,
