@@ -24,6 +24,8 @@ main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
 .row input[type=search] { flex: 1; min-width: 240px; }
 .arrow { color: var(--dim); }
+button.swap { padding: 4px 9px; color: var(--dim); font-size: 15px; line-height: 1.2; }
+button.swap:hover { color: var(--accent); }
 .hint { color: var(--dim); font-size: 13px; margin: 0 0 12px; }
 .legend { color: var(--dim); font-size: 12px; margin-bottom: 10px; display: flex; gap: 6px; align-items: center; }
 

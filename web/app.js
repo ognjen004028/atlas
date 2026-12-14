@@ -168,7 +168,16 @@ $('#matrix').addEventListener('click', (e) => {
 
 // --- compare ---
 let lastPicks = [];
-$('#btn-compare').addEventListener('click', async () => {
+let compared = false;
+$('#btn-swap').addEventListener('click', () => {
+  const [s, d] = [$('#src').value, $('#dst').value];
+  $('#src').value = d;
+  $('#dst').value = s;
+  if (compared) runCompare();
+});
+$('#btn-compare').addEventListener('click', runCompare);
+async function runCompare() {
+  compared = true;
   const repo = $('#repo').value || repos[0].name;
   $('#compare').innerHTML = '<p class="empty">Comparing…</p>';
   try {
@@ -190,7 +199,7 @@ $('#btn-compare').addEventListener('click', async () => {
   } catch (e) {
     $('#compare').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
-});
+}
 $('#compare').addEventListener('click', (e) => {
   const a = e.target.closest('a[data-id]');
   if (a) {
