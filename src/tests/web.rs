@@ -112,6 +112,13 @@ async fn api_routes_answer_with_json() {
     assert_eq!(status["job"]["running"], false);
     assert_eq!(status["enrich_pending"], 6);
     assert!(status["claude"].is_boolean());
+    assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
+    assert!(status["update"]["available"].is_null(), "the fixture's server has not checked");
+
+    // Nothing to install until the daily check has found a release.
+    let r = send(&app, "POST", "/api/update", "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["error"].as_str().unwrap().contains("no newer release"), "{}", r.text());
 }
 
 #[tokio::test]

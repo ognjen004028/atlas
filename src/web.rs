@@ -1,5 +1,5 @@
 use crate::config::{self, Config};
-use crate::{db, enrich, index, query, settings, workitems};
+use crate::{db, enrich, index, query, settings, update, workitems};
 use anyhow::{Result, anyhow};
 use axum::{
     Json, Router,
@@ -28,6 +28,7 @@ pub struct AppState {
     cfg_path: Option<PathBuf>,
     pub conn: Mutex<Connection>,
     pub job: Mutex<Job>,
+    pub update: Mutex<UpdateState>,
     /// Wakes `serve` to listen again, on the port of the config just saved.
     rebind: tokio::sync::Notify,
 }
@@ -39,6 +40,7 @@ impl AppState {
             cfg_path,
             conn: Mutex::new(conn),
             job: Mutex::new(Job::default()),
+            update: Mutex::new(UpdateState::default()),
             rebind: tokio::sync::Notify::new(),
         }
     }
@@ -133,6 +135,16 @@ impl Job {
     }
 }
 
+/// A newer release, found by the daily check, and what became of installing it from the page.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct UpdateState {
+    pub available: Option<update::Release>,
+    pub running: bool,
+    /// The version now in place of the binary: running `atlas serve` needs a restart to use it.
+    pub installed: Option<String>,
+    pub error: Option<String>,
+}
+
 type S = State<Arc<AppState>>;
 
 struct ApiError(StatusCode, anyhow::Error);
@@ -153,6 +165,7 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
     let app = router(state.clone());
     // Pick up branches that moved since the last run, without fetching.
     spawn_index(state.clone(), false);
+    spawn_update_check(state.clone());
     let mut port = state.cfg().port;
     let mut first = true;
     loop {
@@ -202,6 +215,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/status", get(status))
         .route("/api/index", post(start_index))
         .route("/api/enrich", post(start_enrich))
+        .route("/api/update", post(start_update))
         .route("/api/settings", get(settings_get).post(settings_save))
         .route("/api/settings/check", post(settings_check))
         .route("/api/settings/edit", post(settings_edit))
@@ -367,7 +381,69 @@ async fn import(State(s): S, Query(q): Query<ImportQ>, body: String) -> ApiResul
 async fn status(State(s): S) -> ApiResult {
     let job = s.job.lock().unwrap().clone();
     let pending = enrich::pending_count(&s.conn.lock().unwrap()).unwrap_or(0);
-    Ok(Json(json!({ "job": job, "enrich_pending": pending, "claude": enrich::claude_bin(&s.cfg()).is_some() })))
+    let upd = s.update.lock().unwrap().clone();
+    Ok(Json(json!({
+        "job": job,
+        "enrich_pending": pending,
+        "claude": enrich::claude_bin(&s.cfg()).is_some(),
+        "version": update::CURRENT,
+        "update": upd,
+    })))
+}
+
+/// Looks for a newer release now and every few hours (GitHub is asked at most once a day), unless turned off.
+fn spawn_update_check(st: Arc<AppState>) {
+    tokio::spawn(async move {
+        loop {
+            if st.cfg().check_updates {
+                let found = tokio::task::spawn_blocking(|| update::check(update::DAY)).await;
+                if let Ok(Ok(found)) = found {
+                    st.update.lock().unwrap().available = found;
+                }
+            } else {
+                st.update.lock().unwrap().available = None;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+        }
+    });
+}
+
+/// Installs the release the daily check found in place of this binary. This server keeps running the old one.
+async fn start_update(State(s): S) -> ApiResult {
+    let rel = {
+        let mut u = s.update.lock().unwrap();
+        if u.running {
+            return Err(anyhow!("an update is already running").into());
+        }
+        let rel = u.available.clone().ok_or_else(|| anyhow!("no newer release is known"))?;
+        u.running = true;
+        u.error = None;
+        rel
+    };
+    let version = rel.version.clone();
+    s.job.lock().unwrap().note("update", "info", &format!("updating atlas {} to {version}", update::CURRENT));
+    let st = s.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        update::install(&rel, |step| st.job.lock().unwrap().note("update", "info", step))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    let mut u = s.update.lock().unwrap();
+    u.running = false;
+    match result {
+        Ok(path) => {
+            let line = format!("atlas {version} is at {}: restart atlas serve to use it", path.display());
+            s.job.lock().unwrap().note("update", "ok", &line);
+            u.installed = Some(version.clone());
+            Ok(Json(json!({ "installed": version, "path": path.to_string_lossy() })))
+        }
+        Err(e) => {
+            s.job.lock().unwrap().note("update", "error", &format!("update failed: {e:#}"));
+            u.error = Some(format!("{e:#}"));
+            Err(e.into())
+        }
+    }
 }
 
 #[derive(Deserialize)]
