@@ -6,6 +6,7 @@ mod index;
 mod mcp;
 mod query;
 mod settings;
+mod update;
 mod web;
 mod workitems;
 
@@ -29,7 +30,8 @@ usage:
   atlas import <file.csv> [--repo NAME]
                                work item titles from a CSV export (ID and Title columns)
   atlas titles [--limit N]     work item titles from Azure DevOps (work_item_api in atlas.toml)
-  atlas version                the version of this binary
+  atlas update                 install the latest release in place of this binary
+  atlas version                the version of this binary, and whether a newer release is out
 
 options:
   --config <path>              atlas.toml (default: $ATLAS_CONFIG, ./atlas.toml, ~/.atlas/atlas.toml)";
@@ -45,8 +47,35 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if cmd == "version" || cmd == "--version" || cmd == "-V" {
-        println!("atlas {}", env!("CARGO_PKG_VERSION"));
+    if let Ok(exe) = std::env::current_exe() {
+        update::clean_up(&exe);
+    }
+    if cmd == "--version" || cmd == "-V" {
+        println!("atlas {}", update::CURRENT);
+        return Ok(());
+    }
+    if cmd == "version" {
+        println!("atlas {}", update::CURRENT);
+        match update::check(0) {
+            Ok(Some(r)) => println!("atlas {} is out: run `atlas update`\n\n{}", r.version, r.notes),
+            Ok(None) => println!("this is the latest release"),
+            Err(e) => eprintln!("could not check for a newer release: {e:#}"),
+        }
+        return Ok(());
+    }
+    if cmd == "update" {
+        let Some(rel) = update::check(0)? else {
+            println!("atlas {} is the latest release", update::CURRENT);
+            return Ok(());
+        };
+        println!("updating atlas {} to {}", update::CURRENT, rel.version);
+        let path = update::install(&rel, |step| println!("  {step}"))?;
+        println!(
+            "atlas {} is at {}. Running atlas serve and mcp processes keep the old version until they restart.\n\n{}",
+            rel.version,
+            path.display(),
+            rel.notes
+        );
         return Ok(());
     }
     let cfg_path = config::locate(config_arg.as_deref())?;

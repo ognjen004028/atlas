@@ -12,6 +12,7 @@ use std::process::Command;
 mod enrich;
 mod mcp;
 mod settings;
+mod update;
 mod web;
 
 fn git(dir: &Path, args: &[&str]) -> String {

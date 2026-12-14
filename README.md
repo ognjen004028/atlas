@@ -66,7 +66,19 @@ cargo install --locked --git https://github.com/ognjen004028/atlas
 ```
 
 or build it yourself with `cargo build --release`. The binary is `target/release/atlas` (`atlas.exe` on Windows). Run `atlas version` to
-see what you have installed.
+see what you have installed and whether a newer release is out.
+
+### Updating
+
+```powershell
+atlas update
+```
+
+downloads the latest release for your platform, checks it against its `.sha256` and puts it in place of the binary you
+ran, wherever that is. It works while `atlas serve` or an agent's `atlas mcp` is running: they keep the old version
+until they restart. While `atlas serve` runs it looks for a newer release once a day and offers it in a banner with
+the release notes and an *Update* button. `check_updates = false` in `atlas.toml` turns that check off; `atlas update`
+works either way.
 
 ## Use
 

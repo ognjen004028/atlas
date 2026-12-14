@@ -13,6 +13,8 @@ pub struct RawConfig {
     /// Template for the "Port" link: {repo} {key} {branch} {shas}
     pub porter_url: Option<String>,
     pub port: Option<u16>,
+    /// Look for a newer release once a day while `atlas serve` runs (default true).
+    pub check_updates: Option<bool>,
     #[serde(default, rename = "repo")]
     pub repos: Vec<RawRepo>,
 }
@@ -66,6 +68,7 @@ pub struct Config {
     pub enrich_model: String,
     pub porter_url: Option<String>,
     pub port: u16,
+    pub check_updates: bool,
     pub repos: Vec<RepoConfig>,
 }
 
@@ -248,6 +251,7 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
         enrich_model: raw.enrich_model.unwrap_or_else(|| "haiku".into()),
         porter_url: raw.porter_url.filter(|s| !s.is_empty()),
         port: raw.port.unwrap_or(4377),
+        check_updates: raw.check_updates.unwrap_or(true),
         repos,
     })
 }

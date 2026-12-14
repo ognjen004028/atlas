@@ -299,6 +299,7 @@ async function pollJob() {
       $('#btn-enrich').textContent = s.enrich_pending ? `Describe (${s.enrich_pending})` : 'Describe';
       $('#btn-enrich').disabled = !s.claude;
       renderJob(s.job);
+      renderUpdate(s);
       if (!s.job.running) break;
       await new Promise((r) => setTimeout(r, 1500));
     }
@@ -307,6 +308,41 @@ async function pollJob() {
     polling = false;
   }
 }
+// The update banner: a newer release the server's daily check found, and installing it from here.
+function renderUpdate(s) {
+  const u = s.update || {};
+  const rel = u.available;
+  const box = $('#update');
+  box.hidden = !rel || (!u.installed && localStorage.getItem('atlas.update.hidden') === rel.version);
+  if (box.hidden) return;
+  box.className = u.error ? 'err' : u.installed ? 'ok' : '';
+  $('#update-msg').textContent = u.installed
+    ? `Atlas ${u.installed} is installed. Restart atlas serve (and agents' atlas mcp) to use it.`
+    : u.running
+      ? `Installing Atlas ${rel.version}…`
+      : u.error
+        ? `Updating to ${rel.version} failed: ${u.error}`
+        : `Atlas ${rel.version} is out. You have ${s.version}.`;
+  $('#update-notes pre').textContent = rel.notes || '';
+  $('#update-notes').hidden = !rel.notes || !!u.installed;
+  $('#update-go').hidden = !!u.installed;
+  $('#update-go').disabled = !!u.running;
+  $('#update-go').textContent = u.error ? 'Try again' : 'Update';
+}
+$('#update-go').addEventListener('click', async () => {
+  $('#update-go').disabled = true;
+  $('#update-msg').textContent = 'Downloading and checking the new release…';
+  await api('/api/update', { method: 'POST' }).catch(() => {});
+  pollJob();
+});
+$('#update-hide').addEventListener('click', async () => {
+  const s = await api('/api/status');
+  if (s.update && s.update.available) localStorage.setItem('atlas.update.hidden', s.update.available.version);
+  $('#update').hidden = true;
+});
+// The daily check runs while the page is open: look again now and then.
+setInterval(pollJob, 10 * 60 * 1000);
+
 $('#btn-index').addEventListener('click', async () => {
   await api('/api/index?fetch=true', { method: 'POST' });
   pollJob();

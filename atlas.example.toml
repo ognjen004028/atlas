@@ -7,6 +7,10 @@ since = "12 months ago"
 # Port for `atlas serve` (bound to 127.0.0.1 only).
 # port = 4377
 
+# While `atlas serve` runs, look for a newer release once a day and offer it in the web UI.
+# `atlas update` works either way.
+# check_updates = true
+
 # Where the index lives. Default: ~/.atlas/atlas.db
 # db = "~/.atlas/atlas.db"
 

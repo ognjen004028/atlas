@@ -38,6 +38,14 @@ nav button.on { border-color: var(--accent); color: var(--accent); }
 #job-log time { color: var(--dim); flex: none; }
 #job-log .k { color: var(--dim); flex: 0 0 64px; }
 #job-log .lvl-ok { color: var(--ok); } #job-log .lvl-error { color: var(--miss); }
+#update { display: flex; align-items: center; gap: 12px; padding: 6px 20px; border-bottom: 1px solid var(--line); font-size: 13px; background: #1f2226; flex-wrap: wrap; }
+#update.ok { color: var(--ok); } #update.err { color: var(--miss); }
+#update-msg { margin-right: auto; }
+#update-notes summary { cursor: pointer; color: var(--cp); }
+#update-notes[open] { flex-basis: 100%; order: 9; }
+#update-notes pre { font: 12px var(--mono); color: var(--text); white-space: pre-wrap; margin: 8px 0 4px; max-height: 260px; overflow: auto; }
+#update button { padding: 3px 10px; }
+#update-hide { border: 0; background: none; color: var(--dim); font-size: 16px; line-height: 1; }
 main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 #q { width: 100%; font-size: 16px; padding: 10px 14px; }
 .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
