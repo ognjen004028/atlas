@@ -49,20 +49,7 @@ type ApiResult = Result<Json<Value>, ApiError>;
 pub async fn serve(cfg: Config, conn: Connection, open: bool) -> Result<()> {
     let port = cfg.port;
     let state = Arc::new(AppState { cfg, conn: Mutex::new(conn), job: Mutex::new(Job::default()) });
-    let app = Router::new()
-        .route("/", get(|| async { asset("index.html") }))
-        .route("/assets/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
-        .route("/api/repos", get(repos))
-        .route("/api/search", get(search))
-        .route("/api/change/{id}", get(change))
-        .route("/api/matrix", get(matrix))
-        .route("/api/compare", get(compare))
-        .route("/api/port", get(port_plan))
-        .route("/api/import", post(import).layer(DefaultBodyLimit::max(64 << 20)))
-        .route("/api/status", get(status))
-        .route("/api/index", post(start_index))
-        .route("/api/enrich", post(start_enrich))
-        .with_state(state.clone());
+    let app = router(state.clone());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://127.0.0.1:{port}");
     eprintln!("atlas: {url}");
@@ -77,6 +64,23 @@ pub async fn serve(cfg: Config, conn: Connection, open: bool) -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+pub(crate) fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", get(|| async { asset("index.html") }))
+        .route("/assets/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
+        .route("/api/repos", get(repos))
+        .route("/api/search", get(search))
+        .route("/api/change/{id}", get(change))
+        .route("/api/matrix", get(matrix))
+        .route("/api/compare", get(compare))
+        .route("/api/port", get(port_plan))
+        .route("/api/import", post(import).layer(DefaultBodyLimit::max(64 << 20)))
+        .route("/api/status", get(status))
+        .route("/api/index", post(start_index))
+        .route("/api/enrich", post(start_enrich))
+        .with_state(state)
 }
 
 fn open_browser(url: &str) -> std::io::Result<()> {

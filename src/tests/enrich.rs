@@ -1,0 +1,173 @@
+//! Enrich without the Claude CLI: the batching, halving and storing around the describer, the cache that survives
+//! a rebuild, and the parsing of the CLI's JSON envelope.
+
+use super::{commit, fixture};
+use crate::config::RepoConfig;
+use crate::enrich::{self, Item, Pending, Reply};
+use crate::{db, index, query};
+use serde_json::json;
+
+fn describe_all(batch: &[Pending]) -> Vec<Item> {
+    batch
+        .iter()
+        .map(|p| Item {
+            key: p.key.clone(),
+            summary: format!("about {}", p.title),
+            keywords: format!("zebrafish {}", p.key.replace(':', "")),
+        })
+        .collect()
+}
+
+#[test]
+fn describes_newest_first_up_to_the_limit() {
+    let f = fixture("enrich-limit");
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 6);
+
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut progress = Vec::new();
+    let done = enrich::run_with(
+        &conn,
+        &f.cfg,
+        4,
+        |d, n| progress.push((d, n)),
+        |repo: &RepoConfig, batch: &[Pending]| -> Reply {
+            assert_eq!(repo.name, "demo");
+            let first = &batch[0];
+            assert!(!first.subjects.is_empty() && !first.files.is_empty(), "{} has its commits and files", first.key);
+            seen.push(batch.iter().map(|p| p.key.clone()).collect());
+            Ok(Ok(describe_all(batch)))
+        },
+    )
+    .unwrap();
+    assert_eq!(done, 4);
+    assert_eq!(seen.len(), 1, "one batch of four");
+    assert_eq!(progress, [(4, 4)]);
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 2);
+    // Newest first: the changes last touched on release (a second after the rest) are all in the first four.
+    for q in ["123456", "234567", "hotfix"] {
+        let key = query::where_is(&conn, &f.cfg, q, None).unwrap()[0]["key"].as_str().unwrap().to_string();
+        assert!(seen[0].contains(&key), "{key} in {:?}", seen[0]);
+    }
+
+    let rest = enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, b: &[Pending]| -> Reply { Ok(Ok(describe_all(b))) },
+    )
+    .unwrap();
+    assert_eq!(rest, 2);
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 0);
+}
+
+#[test]
+fn unusable_replies_are_asked_again_in_halves() {
+    let f = fixture("enrich-split");
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let bad = query::where_is(&conn, &f.cfg, "excel", None).unwrap()[0]["key"].as_str().unwrap().to_string();
+
+    let mut sizes = Vec::new();
+    let done = enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, batch: &[Pending]| -> Reply {
+            sizes.push(batch.len());
+            if batch.iter().any(|p| p.key == bad) {
+                return Ok(Err("no JSON array in the reply".into()));
+            }
+            Ok(Ok(describe_all(batch)))
+        },
+    )
+    .unwrap();
+    assert_eq!(done, 6);
+    assert_eq!(sizes[0], 6);
+    assert_eq!(*sizes.last().unwrap(), 1, "halved down to the one change that keeps failing");
+    // Every change has been handled: the bad one with an empty summary so the next run does not ask again.
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 0);
+    let summary: String = conn.query_row("SELECT summary FROM changes WHERE key = ?1", [&bad], |r| r.get(0)).unwrap();
+    assert_eq!(summary, "");
+    let described: i64 =
+        conn.query_row("SELECT COUNT(*) FROM changes WHERE summary LIKE 'about %'", [], |r| r.get(0)).unwrap();
+    assert_eq!(described, 5);
+}
+
+#[test]
+fn a_failing_describer_stops_the_run_and_stores_nothing() {
+    let f = fixture("enrich-fail");
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let mut calls = 0;
+    let err = enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, _: &[Pending]| -> Reply {
+            calls += 1;
+            anyhow::bail!("claude failed: not signed in")
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(format!("{err:#}").contains("not signed in"));
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 6);
+}
+
+#[test]
+fn descriptions_are_searchable_and_survive_a_rebuild() {
+    let f = fixture("enrich-cache");
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, b: &[Pending]| -> Reply { Ok(Ok(describe_all(b))) },
+    )
+    .unwrap();
+    let hits = query::search(&conn, &f.cfg, "zebrafish wi123456", None, 5).unwrap();
+    assert_eq!(hits[0]["key"], "wi:123456");
+    assert_eq!(hits[0]["summary"], "about feat: 123456 add watermark to pdf export");
+
+    // A new commit moves main, so the repo's changes are rebuilt; descriptions come back from the cache.
+    commit(&f.repo, "notes.txt", "notes\n", "docs: release notes");
+    let st = index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    assert_eq!(st.branches_changed, 1);
+    let hits = query::search(&conn, &f.cfg, "zebrafish wi123456", None, 5).unwrap();
+    assert_eq!(hits[0]["key"], "wi:123456");
+    assert_eq!(hits[0]["summary"], "about feat: 123456 add watermark to pdf export");
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 1, "only the new change waits");
+}
+
+#[test]
+fn reads_the_cli_envelope() {
+    let envelope =
+        |result: &str, is_error: bool| json!({ "type": "result", "is_error": is_error, "result": result }).to_string();
+    let ok =
+        envelope(r#"Here you go: [{"key":"wi:1","summary":"Adds a thing.","keywords":"thing stvar"}] done"#, false);
+    let items = enrich::parse_reply(true, &ok, "").unwrap().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!((items[0].key.as_str(), items[0].keywords.as_str()), ("wi:1", "thing stvar"));
+
+    // Unusable replies are inner errors, so the batch is retried in halves.
+    let inner = |out: &str| enrich::parse_reply(true, out, "").unwrap().unwrap_err();
+    assert_eq!(inner("plain text"), "claude output was not JSON");
+    assert_eq!(inner(&envelope("I could not do that.", false)), "no JSON array in the reply");
+    assert!(inner(&envelope(r#"[{"key":"wi:1"}]"#, false)).starts_with("parsing the reply"));
+
+    // A failing CLI is an outer error that stops the run, with the most useful reason available.
+    let outer = |ok: bool, out: &str, err: &str| format!("{:#}", enrich::parse_reply(ok, out, err).unwrap_err());
+    assert_eq!(
+        outer(true, &envelope("Credit balance is too low", true), ""),
+        "claude failed: Credit balance is too low"
+    );
+    assert_eq!(outer(false, "", "  Invalid API key\n"), "claude failed: Invalid API key");
+    assert_eq!(outer(false, &envelope("", true), "auth expired"), "claude failed: auth expired");
+}
