@@ -2,6 +2,17 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.2.0] - 2026-12-14
+
+### Added
+- Linux (x86_64 and arm64) and macOS (Apple silicon) builds on every release, with a shell installer:
+  `curl --proto '=https' --tlsv1.2 -LsSf https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.sh | sh`.
+- Tests for the MCP server (every method and tool), the web UI's routes, and `enrich` (batching, retrying in halves,
+  the description cache), now run on Windows, Linux and macOS.
+
+### Fixed
+- `atlas serve --open` opens the browser on macOS.
+
 ## [0.1.1] - 2026-12-14
 
 ### Added
