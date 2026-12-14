@@ -2,6 +2,25 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.3.0] - 2026-12-14
+
+### Added
+- `atlas update` installs the latest release in place of the running binary, after checking it against its
+  `.sha256`. It works while `atlas serve` or `atlas mcp` are running; they keep the old version until they restart.
+  `atlas version` says when a newer release is out. While `atlas serve` runs it looks once a day and offers the new
+  release in a banner, with its notes and an *Update* button; `check_updates = false` in `atlas.toml` turns that off.
+- Filters on *Search* and *Matrix*: status on any branch or environment (as many conditions as you like), last change
+  between two days, author, variant-only changes shown, hidden or alone, and work item type and state. The matrix can
+  hide columns. Search works with filters alone, and the tab, text and filters are kept in the URL, so a filtered view
+  can be bookmarked.
+- The job bar shows a spinner while a job runs, then done or failed with how long it took, and opens to a log of
+  every step (fetching and indexing each repo, describing, importing titles, saving settings, updating).
+- *Compare* has a button to swap the two sides, which reruns the comparison the other way.
+
+### Changed
+- Branches and environments show as separate groups on change cards and in the detail panel, and the matrix groups
+  its environment columns under their own header.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added
