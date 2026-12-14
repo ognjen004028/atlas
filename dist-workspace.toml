@@ -33,3 +33,7 @@ auto-includes = false
 include = ["LICENSE", "README.md", "CHANGELOG.md", "atlas.example.toml"]
 # On pull requests, only check that a release could be planned; build and upload nothing
 pr-run-mode = "plan"
+
+# dist's default runner for Apple silicon builds (macos-14) is no longer offered by GitHub.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
