@@ -84,7 +84,11 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn().map(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().map(|_| ())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
     }

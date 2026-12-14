@@ -1,6 +1,7 @@
 name: rust
 
-# atlas is released for Windows, so lint and test run there. Other platforms get runners when they get releases.
+# Lint and the required tests run on Windows, the main platform. test-unix runs the same tests on the other released
+# platforms.
 on:
   push:
     branches: [main]
@@ -26,6 +27,18 @@ jobs:
 
   test:
     runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+
+  test-unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

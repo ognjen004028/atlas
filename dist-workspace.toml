@@ -1,17 +1,22 @@
 [workspace]
 members = ["cargo:."]
 
-# cargo-dist settings: what a pushed version tag builds and attaches to the GitHub release. Currently a Windows build
-# plus a PowerShell install script.
+# cargo-dist settings: what a pushed version tag builds and attaches to the GitHub release: Windows, Linux and macOS
+# (Apple silicon) builds, a PowerShell install script for Windows and a shell one for Linux and macOS.
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.32.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
-installers = ["powershell"]
+installers = ["shell", "powershell"]
 # Target platforms to build apps for (Rust target-triple syntax)
-targets = ["x86_64-pc-windows-msvc"]
+targets = [
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-apple-darwin",
+]
 # Path that installers should place binaries in
 # ~/.local/bin rather than ~/.cargo/bin, since most users won't have a Rust toolchain installed.
 install-path = ["$XDG_BIN_HOME/", "$XDG_DATA_HOME/../bin", "~/.local/bin"]
