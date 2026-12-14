@@ -23,14 +23,24 @@ function shortBranch(b) {
   return b.replace(/^[^/]+\/(release\/)?/, '');
 }
 
+function chip(p) {
+  const env = p.kind === 'env';
+  const name = env ? p.branch : shortBranch(p.branch);
+  return `<span class="chip ${p.status}${env ? ' env' : ''}" title="${esc(p.branch)}${env ? ' (environment)' : ''}: ${WORD[p.status]}">${MARK[p.status]} ${esc(name)}</span>`;
+}
+const branchesOf = (presence) => presence.filter((p) => p.kind !== 'env');
+const envsOf = (presence) => presence.filter((p) => p.kind === 'env');
+const chipRow = (list, label) =>
+  !list.length
+    ? ''
+    : label
+      ? `<div class="chips labelled"><span class="chips-label">${label}</span><div class="chips-list">${list.map(chip).join('')}</div></div>`
+      : `<div class="chips">${list.map(chip).join('')}</div>`;
+
+// Cards: branches on one row and environments on their own labelled row, so deployments are easy to spot.
 function chips(presence) {
-  return `<div class="chips">${presence
-    .map((p) => {
-      const env = p.kind === 'env';
-      const name = env ? p.branch : shortBranch(p.branch);
-      return `<span class="chip ${p.status}${env ? ' env' : ''}" title="${esc(p.branch)}${env ? ' (environment)' : ''}: ${WORD[p.status]}">${MARK[p.status]} ${esc(name)}</span>`;
-    })
-    .join('')}</div>`;
+  const envs = envsOf(presence);
+  return chipRow(branchesOf(presence), envs.length ? 'branches' : '') + chipRow(envs, 'environments');
 }
 
 const badge = (c) => (c.variant ? ` <span class="badge" title="Not expected on the second line of a twin pair">${esc(c.variant_label || 'variant only')}</span>` : '');
@@ -100,7 +110,8 @@ async function openChange(id) {
     ${c.work_items.map(wiLine).join('')}
     ${c.summary ? `<p>${esc(c.summary)}</p>` : ''}
     ${c.keywords ? `<p style="color:var(--dim);font-size:12px">${esc(c.keywords)}</p>` : ''}
-    <h4>Branches</h4>${chips(c.presence)}
+    <h4>Branches</h4>${chipRow(branchesOf(c.presence)) || '<p class="hint">On no tracked branch.</p>'}
+    ${envsOf(c.presence).length ? `<h4>Environments</h4>${chipRow(envsOf(c.presence))}` : ''}
     ${ports ? `<div class="ports">${ports}</div><div id="port-plan"></div>` : ''}
     <h4>Commits</h4>
     ${c.commits
@@ -148,12 +159,19 @@ async function loadMatrix() {
   try {
     const m = await api(`/api/matrix?repo=${encodeURIComponent(repo)}&missing=${$('#missing').checked}&q=${encodeURIComponent($('#mq').value)}`);
     const env = (i) => m.kinds && m.kinds[i] === 'env';
-    $('#matrix').innerHTML = `<table><thead><tr><th>change</th><th>title</th>${m.branches
-      .map((b, i) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}">${esc(env(i) ? b : shortBranch(b))}</th>`)
+    // Environments come after the branches; when there are any, a header row groups the two and a rule splits them.
+    const nEnv = m.branches.filter((_, i) => env(i)).length;
+    const nBr = m.branches.length - nEnv;
+    const first = (i) => (env(i) && i === nBr ? ' first' : '');
+    const groups = nEnv
+      ? `<tr class="groups"><th colspan="2"></th>${nBr ? `<th colspan="${nBr}">branches</th>` : ''}<th colspan="${nEnv}" class="env first">environments</th></tr>`
+      : '';
+    $('#matrix').innerHTML = `<table><thead>${groups}<tr><th>change</th><th>title</th>${m.branches
+      .map((b, i) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}${first(i)}">${esc(env(i) ? b : shortBranch(b))}</th>`)
       .join('')}</tr></thead><tbody>${m.rows
       .map(
         (r) => `<tr data-id="${r.id}"><td class="key">${esc(r.key)}</td><td class="title" title="${esc(r.title)}">${esc(r.title)}</td>${r.cells
-          .map((s, i) => `<td class="cell ${s}${env(i) ? ' env' : ''}" title="${WORD[s]}">${MARK[s]}</td>`)
+          .map((s, i) => `<td class="cell ${s}${env(i) ? ' env' : ''}${first(i)}" title="${WORD[s]}">${MARK[s]}</td>`)
           .join('')}</tr>`,
       )
       .join('')}</tbody></table>`;
