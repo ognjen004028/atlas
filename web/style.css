@@ -18,7 +18,26 @@ button { cursor: pointer; }
 button:hover { border-color: var(--dim); }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 nav button.on { border-color: var(--accent); color: var(--accent); }
-#job { padding: 6px 20px; font-size: 13px; color: var(--accent); border-bottom: 1px solid var(--line); font-family: var(--mono); }
+#job { border-bottom: 1px solid var(--line); font: 13px var(--mono); color: var(--accent); background: var(--bg); }
+#job.ok { color: var(--ok); } #job.err { color: var(--miss); }
+.job-bar { display: flex; align-items: center; gap: 10px; padding: 4px 20px; }
+.job-state { width: 14px; height: 14px; flex: none; display: inline-grid; place-items: center; font-size: 13px; }
+#job.running .job-state { border: 2px solid var(--line); border-top-color: currentColor; border-radius: 50%; animation: spin .8s linear infinite; }
+#job.ok .job-state::before { content: '✓'; } #job.err .job-state::before { content: '✗'; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { #job.running .job-state { animation: none; border-color: currentColor; border-style: dotted; } }
+#job-toggle { flex: 1; min-width: 0; display: flex; gap: 12px; text-align: left; border: 0; background: none; color: inherit; font: inherit; padding: 2px 0; overflow: hidden; }
+#job-msg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#job-msg::after { content: ' ▾'; color: var(--dim); }
+#job-toggle[aria-expanded=true] #job-msg::after { content: ' ▴'; }
+#job-time { color: var(--dim); white-space: nowrap; margin-left: auto; }
+#job-close { border: 0; background: none; color: var(--dim); padding: 0 6px; font-size: 16px; line-height: 1; }
+#job-close:hover { color: var(--text); }
+#job-log { list-style: none; margin: 0; padding: 6px 20px 8px 44px; max-height: 260px; overflow: auto; border-top: 1px solid var(--line); font-size: 12px; color: var(--text); }
+#job-log li { display: flex; gap: 10px; padding: 1px 0; }
+#job-log time { color: var(--dim); flex: none; }
+#job-log .k { color: var(--dim); flex: 0 0 64px; }
+#job-log .lvl-ok { color: var(--ok); } #job-log .lvl-error { color: var(--miss); }
 main { padding: 20px; max-width: 1400px; margin: 0 auto; }
 #q { width: 100%; font-size: 16px; padding: 10px 14px; }
 .row { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
