@@ -446,6 +446,25 @@ fn a_wide_pr_is_its_own_change_and_glues_nothing() {
 }
 
 #[test]
+fn quoted_prs_join_the_pr_they_name() {
+    let f = fixture("quoted");
+    let r = &f.repo;
+    commit(r, "title.txt", "pdf title\n", "Merged PR 610001: change the pdf file title");
+    commit(r, "title.txt", "pdf title\n\n", "Merged PR 610002: Cherry pick PR 610001: change the pdf file title");
+    commit(r, "title.txt", "", "Revert \"Merged PR 610001: change the pdf file title\"");
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let keys: Vec<String> = {
+        let mut st = conn.prepare("SELECT DISTINCT ch.key FROM commits c JOIN changes ch ON ch.id = c.change_id WHERE c.subject LIKE '%pdf file title%'").unwrap();
+        st.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    assert_eq!(keys, ["pr:610001"], "a quoted PR is not a work item, and its copies join it");
+    assert_eq!(index::quoted_prs("Merged PR 7: Merged PR 6: add token"), [6]);
+    assert!(index::quoted_prs("Merged PR 7: fix PR comments").is_empty());
+}
+
+#[test]
 fn sync_merge_subjects() {
     let f = fixture("sync-subjects");
     let repo = &f.cfg.repos[0];

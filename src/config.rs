@@ -111,7 +111,7 @@ impl RepoConfig {
     pub fn rebuild_key(&self) -> String {
         let paths: Vec<&str> = self.variant_only_paths.iter().map(Regex::as_str).collect();
         format!(
-            "v3|{}|{}|{}",
+            "v4|{}|{}|{}",
             self.ignore_subjects.as_str(),
             paths.join("\u{1f}"),
             self.variant_only_subjects.as_ref().map_or("", Regex::as_str)
