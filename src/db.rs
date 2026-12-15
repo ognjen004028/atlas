@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS commits(
   change_id INTEGER,
   class_id INTEGER,
   variant INTEGER NOT NULL DEFAULT 0,
+  brought TEXT,
   PRIMARY KEY(repo_id, sha)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS commits_change ON commits(change_id);
@@ -82,12 +83,13 @@ CREATE TABLE IF NOT EXISTS work_items(
 "#;
 
 /// Columns added after the first release: (table, column, definition).
-const ADDED_COLUMNS: [(&str, &str, &str); 5] = [
+const ADDED_COLUMNS: [(&str, &str, &str); 6] = [
     ("repos", "rebuild_key", "TEXT"),
     ("branches", "kind", "TEXT NOT NULL DEFAULT 'branch'"),
     ("branches", "ref", "TEXT"),
     ("commits", "variant", "INTEGER NOT NULL DEFAULT 0"),
     ("changes", "variant", "INTEGER NOT NULL DEFAULT 0"),
+    ("commits", "brought", "TEXT"),
 ];
 
 fn migrate(conn: &Connection) -> Result<()> {

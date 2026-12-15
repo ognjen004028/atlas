@@ -4,7 +4,8 @@
 //! else a commit. Commits are grouped with a union-find over four links: shared work item,
 //! shared PR, shared patch-id, shared normalised subject (the subject link is what pairs a
 //! release line with a twin it is replayed into, where SHA and patch-id differ, so it needs a
-//! file in common). A PR merge is also linked to the commits it brought in. A *sync* merge (main
+//! file in common). A PR merge is also linked to the commits it brought in, as git counts them
+//! (second parent, not first parent). A *sync* merge (main
 //! into a release, a roll-up naming many work items) takes no part in any link: it carries
 //! the work of others. Within a change, commits that are copies of each other form a
 //! *class*; a change is fully on a branch when every class has a commit there.
@@ -29,6 +30,10 @@ static HASH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)").unwr
 /// Commits brought in by one merge, walked from its second parent, above which the merge is
 /// treated as a sync of two lines rather than a feature landing.
 const MAX_MERGE_WALK: usize = 60;
+
+/// Commits stored per merge for the range it brought in. A merge that brought in more is a sync
+/// of two lines, or brought in another tracked line the walk stops at; it is stored as `*`.
+const MAX_MERGE_RANGE: usize = 300;
 
 /// Work items a merge may name and still be one piece of work. A sync PR lists those of
 /// everything it carries.
@@ -211,6 +216,7 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
         }
         tx.commit()?;
     }
+    fill_merge_ranges(conn, repo, repo_id)?;
 
     let key = repo.rebuild_key();
     let stored: Option<String> =
@@ -226,6 +232,55 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
     Ok(stats)
 }
 
+/// Stores what each merge brought in (`second parent ^first parent`) for merges that have none
+/// yet. Merges never change, so this runs once per merge. A merge git cannot read keeps none
+/// and is walked as before.
+fn fill_merge_ranges(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -> Result<()> {
+    let todo: Vec<(String, String, String)> = {
+        let mut st = conn.prepare(
+            "SELECT sha, parents FROM commits WHERE repo_id = ?1 AND brought IS NULL AND instr(parents, ' ') > 0",
+        )?;
+        st.query_map([repo_id], |r| {
+            let (sha, parents): (String, String) = (r.get(0)?, r.get(1)?);
+            let mut p = parents.split_whitespace().map(str::to_string);
+            Ok((sha, p.next().unwrap_or_default(), p.next().unwrap_or_default()))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
+    let per = todo.len().div_ceil(workers);
+    let found: Vec<(&str, String)> = std::thread::scope(|s| {
+        let jobs: Vec<_> = todo
+            .chunks(per)
+            .map(|chunk| {
+                s.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|(sha, first, second)| {
+                            let shas = git::range(&repo.path, second, first, MAX_MERGE_RANGE + 1).ok()?;
+                            let v = if shas.len() > MAX_MERGE_RANGE { "*".to_string() } else { shas.join(" ") };
+                            Some((sha.as_str(), v))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+    });
+    let tx = conn.transaction()?;
+    {
+        let mut upd = tx.prepare("UPDATE commits SET brought = ?1 WHERE repo_id = ?2 AND sha = ?3")?;
+        for (sha, v) in found {
+            upd.execute(params![v, repo_id, sha])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 struct Row {
     sha: String,
     parents: Vec<String>,
@@ -236,6 +291,8 @@ struct Row {
     patch_id: Option<String>,
     pr: Option<i64>,
     wis: Vec<i64>,
+    /// For a merge: what it brought in, as git counts it; None when unknown or too many to store.
+    brought: Option<HashSet<String>>,
     variant: bool,
     sync: bool,
 }
@@ -275,7 +332,7 @@ fn link_by<K: std::hash::Hash + Eq>(dsu: &mut Dsu, keys: impl Iterator<Item = (u
 pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -> Result<usize> {
     let rows: Vec<Row> = {
         let mut st = conn.prepare(
-            "SELECT sha, parents, time, subject, norm_subject, files, patch_id, pr, work_items FROM commits c
+            "SELECT sha, parents, time, subject, norm_subject, files, patch_id, pr, work_items, brought FROM commits c
              WHERE repo_id = ?1 AND EXISTS(SELECT 1 FROM branch_commits bc JOIN branches b ON b.id = bc.branch_id
                                           WHERE b.repo_id = ?1 AND bc.sha = c.sha)",
         )?;
@@ -292,6 +349,10 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                 patch_id: r.get(6)?,
                 pr: r.get(7)?,
                 wis: wis.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
+                brought: r
+                    .get::<_, Option<String>>(9)?
+                    .filter(|b| b != "*")
+                    .map(|b| b.split_whitespace().map(str::to_string).collect()),
                 variant: false,
                 sync: false,
             })
@@ -345,7 +406,9 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
         }
     }
 
-    // A merge is linked to the short side branch it brought in (a PR or a feature branch).
+    // A merge is linked to the short side branch it brought in (a PR or a feature branch). The walk
+    // stays inside what git says the merge brought: a PR stacked on another, or landing on a line
+    // that is not tracked, would otherwise take commits an earlier PR already brought there.
     for (i, r) in rows.iter().enumerate() {
         if r.parents.len() < 2 || r.sync {
             continue;
@@ -355,7 +418,8 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
         let mut members = Vec::new();
         let mut too_big = false;
         while let Some(sha) = stack.pop() {
-            if mainline.contains(sha) || !seen.insert(sha) {
+            let outside = r.brought.as_ref().is_some_and(|b| !b.contains(sha));
+            if outside || mainline.contains(sha) || !seen.insert(sha) {
                 continue;
             }
             let Some(&j) = idx.get(sha) else { continue };
