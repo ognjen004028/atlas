@@ -424,6 +424,28 @@ fn stacked_prs_on_an_untracked_line_stay_apart() {
 }
 
 #[test]
+fn a_wide_pr_is_its_own_change_and_glues_nothing() {
+    let f = fixture("wide");
+    let r = &f.repo;
+    // A squash-merged hardening PR names seven work items, two of which have changes of their own.
+    commit(
+        r,
+        "hardening.txt",
+        "sanitize html input\n",
+        "Merged PR 50: Hotfix/hardening pass\n\nRelated work items: #123456, #234567, #300001, #300002, #300003, #300004, #300005",
+    );
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let hits = query::search(&conn, &f.cfg, "hardening", Some("demo"), 10).unwrap();
+    assert_eq!(hits[0]["key"], "pr:50", "{hits:#}");
+    assert_eq!(query::where_is(&conn, &f.cfg, "50", Some("demo")).unwrap()[0]["key"], "pr:50");
+    let change_of = |q: &str| query::where_is(&conn, &f.cfg, q, Some("demo")).unwrap()[0]["key"].clone();
+    assert_eq!(change_of("watermark"), "wi:123456");
+    assert_eq!(change_of("vote comments"), "wi:234567");
+}
+
+#[test]
 fn sync_merge_subjects() {
     let f = fixture("sync-subjects");
     let repo = &f.cfg.repos[0];
@@ -455,6 +477,13 @@ fn sync_merge_subjects() {
     assert!(index::is_sync_merge(repo, "Merged PR 2: sync with main", false, 0));
     assert!(!index::is_sync_merge(repo, "fix: sync with main after login", false, 0));
     assert!(index::is_sync_merge(repo, "Merged PR 17: Release 16", true, 40));
+    // A batch of fixes naming several work items is wide, not a sync; a roll-up naming many is a sync.
+    assert!(!index::is_sync_merge(repo, "Merged PR 18: search bug fixes", true, 8));
+    assert!(index::is_wide(repo, "Merged PR 18: search bug fixes", true, 8));
+    assert!(index::is_wide(repo, "Merged PR 19: Hotfix/hardening pass", false, 8));
+    assert!(!index::is_wide(repo, "Merged PR 17: Release 16", true, 40));
+    assert!(!index::is_wide(repo, "Merged PR 2: sync with main", true, 8));
+    assert!(!index::is_wide(repo, "fix: 100001 100002 100003 100004 100005 100006", false, 6));
 }
 
 #[test]

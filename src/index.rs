@@ -35,9 +35,14 @@ const MAX_MERGE_WALK: usize = 60;
 /// of two lines, or brought in another tracked line the walk stops at; it is stored as `*`.
 const MAX_MERGE_RANGE: usize = 300;
 
-/// Work items a merge may name and still be one piece of work. A sync PR lists those of
+/// Work items a merge may name and still link like any piece of work. A sync PR lists those of
 /// everything it carries.
 const MAX_MERGE_WORK_ITEMS: usize = 5;
+
+/// Work items a PR may name and still be one piece of work (a batch of bug fixes, a hardening
+/// pass) when its subject does not read as a sync. Such a *wide* PR is a change of its own that
+/// takes no part in work item links. A PR naming more is a roll-up.
+const MAX_WIDE_WORK_ITEMS: usize = 15;
 
 /// A merge subject (without its `Merged PR n:` prefix) that reads like a sync of two lines.
 static SYNC_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,7 +97,16 @@ pub(crate) fn is_sync_merge(repo: &RepoConfig, subject: &str, is_merge: bool, wo
         return false;
     }
     let s = PR_RE.replace(subject.trim(), "");
-    work_items > MAX_MERGE_WORK_ITEMS || SYNC_RE.is_match(&s) || repo.ignore_subjects.is_match(&s)
+    work_items > MAX_WIDE_WORK_ITEMS || SYNC_RE.is_match(&s) || repo.ignore_subjects.is_match(&s)
+}
+
+/// A PR naming more work items than one piece of work usually does, that is not a sync: it stays
+/// a change of its own but links no work items and does not take its branch along, so it cannot
+/// glue the changes of the work items it names together.
+pub(crate) fn is_wide(repo: &RepoConfig, subject: &str, is_merge: bool, work_items: usize) -> bool {
+    work_items > MAX_MERGE_WORK_ITEMS
+        && (is_merge || pr_number(subject).is_some())
+        && !is_sync_merge(repo, subject, is_merge, work_items)
 }
 
 fn is_merge_like(subject: &str, is_merge: bool) -> bool {
@@ -295,6 +309,7 @@ struct Row {
     brought: Option<HashSet<String>>,
     variant: bool,
     sync: bool,
+    wide: bool,
 }
 
 struct Dsu(Vec<usize>);
@@ -355,6 +370,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                     .map(|b| b.split_whitespace().map(str::to_string).collect()),
                 variant: false,
                 sync: false,
+                wide: false,
             })
         })?
         .collect::<Result<_, _>>()?
@@ -363,6 +379,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
     for r in &mut rows {
         r.variant = repo.is_variant_subject(&r.subject) || repo.is_variant_files(r.files.lines());
         r.sync = is_sync_merge(repo, &r.subject, r.parents.len() > 1, r.wis.len());
+        r.wide = is_wide(repo, &r.subject, r.parents.len() > 1, r.wis.len());
     }
     let rows = rows;
     let idx: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.sha.as_str(), i)).collect();
@@ -384,7 +401,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
     let mut dsu = Dsu::new(n);
     // Sync merges take no part in any link: what they name is the work of others.
     let linkable = || rows.iter().enumerate().filter(|(_, r)| !r.sync);
-    link_by(&mut dsu, linkable().flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
+    link_by(&mut dsu, linkable().filter(|(_, r)| !r.wide).flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
     link_by(&mut dsu, linkable().filter_map(|(i, r)| r.pr.map(|p| (i, p))));
     link_by(&mut dsu, linkable().filter_map(|(i, r)| r.patch_id.clone().map(|p| (i, p))));
     // Same subject links a replay to its original only when they touch a file in common:
@@ -410,7 +427,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
     // stays inside what git says the merge brought: a PR stacked on another, or landing on a line
     // that is not tracked, would otherwise take commits an earlier PR already brought there.
     for (i, r) in rows.iter().enumerate() {
-        if r.parents.len() < 2 || r.sync {
+        if r.parents.len() < 2 || r.sync || r.wide {
             continue;
         }
         let mut seen = HashSet::new();
@@ -497,7 +514,9 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             let mut prs: Vec<i64> = members.iter().filter_map(|&i| rows[i].pr).collect();
             prs.sort_unstable();
             prs.dedup();
-            let key = if let Some(w) = wis.first() {
+            // A wide PR's work items are shown and searchable, but name other changes.
+            let own_wi = members.iter().filter(|&&i| !rows[i].wide).flat_map(|&i| rows[i].wis.iter()).min();
+            let key = if let Some(w) = own_wi {
                 format!("wi:{w}")
             } else if let Some(p) = prs.first() {
                 format!("pr:{p}")
