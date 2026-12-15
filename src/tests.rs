@@ -251,6 +251,36 @@ fn search_finds_by_title_words_and_ids() {
 }
 
 #[test]
+fn search_ranks_changes_with_every_word_first() {
+    let f = fixture("ranking");
+    let r = &f.repo;
+    // A long change (one work item, many commits) has every word once; a short one has two of them.
+    for (i, what) in ["helm charts", "ingress rules", "service bus", "managed identity", "cookie auth", "build tags"]
+        .iter()
+        .enumerate()
+    {
+        commit(
+            r,
+            &format!("infra{i}.txt"),
+            what,
+            &format!("feat: 345001 move the {what} over to the new cluster setup"),
+        );
+    }
+    commit(r, "infra9.txt", "pinned\n", "fix: 345001 pin docker runtime dependencies");
+    commit(r, "rt.txt", "rt\n", "chore: docker runtime");
+    commit(r, "mail.txt", "notify\n", "feat: notify participants by mail");
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let hits = query::search(&conn, &f.cfg, "pin docker runtime", None, 5).unwrap();
+    assert_eq!(hits[0]["key"], "wi:345001", "{hits:#}");
+    assert!(hits.as_array().unwrap().iter().any(|h| h["title"] == "chore: docker runtime"), "any word still finds");
+    // A word in another form finds its stem.
+    let hits = query::search(&conn, &f.cfg, "notified", None, 5).unwrap();
+    assert_eq!(hits[0]["title"], "feat: notify participants by mail", "{hits:#}");
+}
+
+#[test]
 fn subject_normalisation() {
     assert_eq!(
         index::normalize_subject("Merged PR 4021: validate mandatory fields when routing"),

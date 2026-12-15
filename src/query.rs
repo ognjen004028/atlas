@@ -471,15 +471,42 @@ fn card(conn: &Connection, cfg: &Config, ids: &[i64]) -> Result<Vec<Value>> {
     Ok(ids.iter().filter_map(|i| by_id.remove(i)).collect())
 }
 
-/// FTS5 query from free text: every word as a prefix term, OR-ed, ranked by BM25 with the
-/// title and keywords weighted above summary, subjects and paths.
+/// The words of free text, lowercased: two characters or more.
+fn fts_terms(q: &str) -> Vec<String> {
+    q.split(|c: char| !c.is_alphanumeric()).filter(|t| t.chars().count() >= 2).map(str::to_lowercase).collect()
+}
+
+/// A word without its last three letters when it has six or more, so `notified` also finds `notify`.
+fn stem(t: &str) -> String {
+    let n = t.chars().count();
+    if n >= 6 { t.chars().take((n - 3).max(4)).collect() } else { t.to_string() }
+}
+
+/// FTS5 query: every word as a prefix term, joined by `op`.
+fn fts_join(terms: &[String], op: &str, stemmed: bool) -> String {
+    terms.iter().map(|t| format!("\"{}\"*", if stemmed { stem(t) } else { t.clone() })).collect::<Vec<_>>().join(op)
+}
+
+/// FTS5 query from free text: any word, as a prefix term.
 fn fts_query(q: &str) -> Option<String> {
-    let terms: Vec<String> = q
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.chars().count() >= 2)
-        .map(|t| format!("\"{}\"*", t.to_lowercase()))
-        .collect();
-    (!terms.is_empty()).then(|| terms.join(" OR "))
+    let terms = fts_terms(q);
+    (!terms.is_empty()).then(|| fts_join(&terms, " OR ", false))
+}
+
+/// Search tiers, best first: changes that have every word, then every word or its stem, then any of them.
+/// Each tier is ranked by BM25 with the title and keywords weighted above summary, subjects and paths.
+fn fts_tiers(q: &str) -> Vec<String> {
+    let terms = fts_terms(q);
+    if terms.is_empty() {
+        return vec![];
+    }
+    let mut tiers: Vec<String> = Vec::new();
+    for t in [fts_join(&terms, " AND ", false), fts_join(&terms, " AND ", true), fts_join(&terms, " OR ", true)] {
+        if !tiers.contains(&t) {
+            tiers.push(t);
+        }
+    }
+    tiers
 }
 
 pub fn search(conn: &Connection, cfg: &Config, q: &str, repo: Option<&str>, limit: usize) -> Result<Value> {
@@ -504,17 +531,25 @@ pub fn search_filtered(
     let fetch = if f.has.is_empty() { limit } else { 5000 };
     // Exact hits first: a work item, PR or commit.
     let mut ids: Vec<i64> = f.keep(conn, exact(conn, q, repo)?)?;
-    let mut args: Vec<SqlValue> = Vec::new();
-    let found_sql = match fts_query(q) {
-        Some(m) => {
-            args.push(m.into());
-            "SELECT f.rowid FROM changes_fts f JOIN changes ch ON ch.id = f.rowid WHERE changes_fts MATCH ?"
-        }
-        None if q.is_empty() && !f.is_empty() => "SELECT ch.id FROM changes ch WHERE 1",
-        None => "",
+    // One query per tier (none with no text but a filter), each adding what earlier ones did not find.
+    let tiers: Vec<Option<String>> = match fts_tiers(q) {
+        t if !t.is_empty() => t.into_iter().map(Some).collect(),
+        _ if q.is_empty() && !f.is_empty() => vec![None],
+        _ => vec![],
     };
-    if !found_sql.is_empty() {
-        let mut sql = found_sql.to_string();
+    for m in tiers {
+        if ids.len() >= fetch {
+            break;
+        }
+        let mut args: Vec<SqlValue> = Vec::new();
+        let mut sql = match m {
+            Some(m) => {
+                args.push(m.into());
+                "SELECT f.rowid FROM changes_fts f JOIN changes ch ON ch.id = f.rowid WHERE changes_fts MATCH ?"
+            }
+            None => "SELECT ch.id FROM changes ch WHERE 1",
+        }
+        .to_string();
         if let Some(r) = rid {
             sql.push_str(" AND ch.repo_id = ?");
             args.push(r.into());
