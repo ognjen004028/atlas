@@ -396,6 +396,34 @@ fn generic_subjects_and_borrowed_prs_stay_apart() {
 }
 
 #[test]
+fn stacked_prs_on_an_untracked_line_stay_apart() {
+    let f = fixture("stacked");
+    let r = &f.repo;
+    // PR 40 and PR 41 land on an untracked line; PR 41's branch was cut from PR 40's.
+    git(r, &["checkout", "-q", "-b", "hardening", "main"]);
+    git(r, &["checkout", "-q", "-b", "bump-a"]);
+    commit(r, "a.lock.txt", "a 2\n", "chore: bump the pdf library");
+    git(r, &["checkout", "-q", "-b", "bump-b"]);
+    commit(r, "b.lock.txt", "b 2\n", "chore: bump the yaml parser");
+    git(r, &["checkout", "-q", "hardening"]);
+    git(r, &["merge", "-q", "--no-ff", "bump-a", "-m", "Merged PR 40: chore: bump the pdf library"]);
+    git(r, &["merge", "-q", "--no-ff", "bump-b", "-m", "Merged PR 41: chore: bump the yaml parser"]);
+    git(r, &["checkout", "-q", "main"]);
+    git(r, &["merge", "-q", "--no-ff", "hardening", "-m", "Merge branch 'hardening' into main"]);
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let change_of = |subject: &str| -> i64 {
+        conn.query_row("SELECT change_id FROM commits WHERE subject = ?1", [subject], |r| r.get(0)).unwrap()
+    };
+    let a = change_of("chore: bump the pdf library");
+    let b = change_of("chore: bump the yaml parser");
+    assert_ne!(a, b, "PR 41 does not take what PR 40 already brought");
+    assert_eq!(change_of("Merged PR 40: chore: bump the pdf library"), a);
+    assert_eq!(change_of("Merged PR 41: chore: bump the yaml parser"), b);
+}
+
+#[test]
 fn sync_merge_subjects() {
     let f = fixture("sync-subjects");
     let repo = &f.cfg.repos[0];

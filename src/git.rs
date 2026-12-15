@@ -132,6 +132,13 @@ pub fn rev_list_first_parent(repo: &Path, rev: &str, since: &str) -> Result<Vec<
     Ok(run(c)?.lines().map(str::to_string).collect())
 }
 
+/// Commits reachable from `include` and not from `exclude`, at most `max` of them.
+pub fn range(repo: &Path, include: &str, exclude: &str, max: usize) -> Result<Vec<String>> {
+    let mut c = git(repo);
+    c.args(["rev-list", &format!("--max-count={max}"), include, &format!("^{exclude}"), "--"]);
+    Ok(run(c)?.lines().map(str::to_string).collect())
+}
+
 /// First-parent commits of `a` that are not reachable from `b`, oldest first.
 pub fn first_parent_gap(repo: &Path, a: &str, b: &str, since: &str) -> Result<Vec<String>> {
     let mut c = git(repo);
