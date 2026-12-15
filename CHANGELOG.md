@@ -2,6 +2,30 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.4.0] - 2026-12-15
+
+### Changed
+- Search puts the changes that have every word of the query first, then those that have every word or its stem
+  (`notified` finds `notify`), then those that have any of them. A commit searched by its own subject now finds its
+  card in the top five far more often, most of all on large cards that hold many commits.
+- `atlas enrich` describes several batches at once. The new `enrich_parallel` setting (default 4, 1 to 16) says how
+  many; 80 changes took 27 s instead of 152 s.
+- `atlas enrich` writes its keywords in English only. Changes described before keep their keywords until they are
+  described again.
+
+### Fixed
+- A merge takes into its card only the commits git says it brought in. A pull request stacked on another one, or
+  landing on a branch atlas does not track, no longer pulls in work an earlier pull request already brought, which
+  had made oversized cards that showed as partly present on branches that had the work.
+- A pull request that names several work items (six to fifteen), and does not read as a sync, is a card of its own
+  that can be found by its number, its work items and its words. Its work items do not link it to other cards.
+  Before, it was taken for a sync and could not be found at all.
+- A pull request number quoted in a subject (a revert, a cherry-pick pull request, a pull request merged on from
+  another line) links to that pull request instead of being read as a work item.
+
+Indexes regroup on the next `atlas index`, which also reads what each merge brought in once. Run `atlas enrich`
+afterwards to describe the regrouped cards.
+
 ## [0.3.1] - 2026-12-15
 
 ### Fixed
