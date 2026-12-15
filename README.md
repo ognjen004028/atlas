@@ -9,7 +9,7 @@
 
 It runs as a small local web UI and as an MCP server, so agents can ask the same questions before they implement or port something.
 
-One ~4 MB binary, ~15 MB of RAM, no runtime, no background service. Search takes milliseconds because it is plain SQLite FTS5. The "meaning" is written once at index time: Claude describes each change in a sentence and adds keywords in English and Serbian.
+One ~4 MB binary, ~15 MB of RAM, no runtime, no background service. Search takes milliseconds because it is plain SQLite FTS5. The "meaning" is written once at index time: Claude describes each change in a sentence and adds English keywords.
 
 ## How changes are matched
 

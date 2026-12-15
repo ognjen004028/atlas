@@ -228,7 +228,7 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Repl
         "You index software changes from the git history of the \"{}\" repository so developers can search them.\n\
          For each change below, return one object {{\"key\", \"summary\", \"keywords\"}}.\n\
          - summary: one or two plain sentences: what the feature or fix does for users, and which area or module it lives in.\n\
-         - keywords: 8 to 15 space-separated search terms, in English and in Serbian (Latin script, no diacritics), \
+         - keywords: 8 to 15 space-separated search terms in English, \
          including synonyms a developer might type and the module or component names from the file paths.\n\
          Reply with a JSON array only, no prose, no code fence. Do not use any tools.\n\nChanges:\n{}",
         repo.name,
