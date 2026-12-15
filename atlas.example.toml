@@ -18,6 +18,8 @@ since = "12 months ago"
 # Claude desktop app ships. Model for summaries and keywords:
 # claude_bin = "C:/path/to/claude.exe"
 # enrich_model = "haiku"
+# Batches of 20 changes described at once (1 to 16). Default 4:
+# enrich_parallel = 4
 
 # Port -> shows a cherry-pick script for every branch that lacks a change. Optionally also a link
 # to a tool of your own. Placeholders: {repo} {key} {branch} {shas}

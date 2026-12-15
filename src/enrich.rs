@@ -78,12 +78,14 @@ pub fn run(conn: &Connection, cfg: &Config, limit: usize, progress: impl FnMut(u
 }
 
 /// `run` with the describer passed in, so the batching and storing can be tested without the Claude CLI.
+/// Each round takes up to `enrich_parallel` batches and describes them at once; only the describing runs in
+/// parallel, the index is written from this thread.
 pub(crate) fn run_with(
     conn: &Connection,
     cfg: &Config,
     limit: usize,
     mut progress: impl FnMut(usize, usize),
-    mut describe: impl FnMut(&RepoConfig, &[Pending]) -> Reply,
+    describe: impl Fn(&RepoConfig, &[Pending]) -> Reply + Sync,
 ) -> Result<usize> {
     let mut done = 0usize;
     for repo in &cfg.repos {
@@ -92,43 +94,67 @@ pub(crate) fn run_with(
             continue;
         };
         while done < limit {
-            let batch = pending(conn, rid, BATCH.min(limit - done))?;
-            if batch.is_empty() {
+            let round = pending(conn, rid, (BATCH * cfg.enrich_parallel).min(limit - done))?;
+            if round.is_empty() {
                 break;
             }
-            let items = ask_split(&mut describe, repo, &batch)?;
-            let tx = conn.unchecked_transaction()?;
-            let mut n = 0;
-            for it in items {
-                let Some(p) = batch.iter().find(|p| p.key == it.key) else { continue };
-                tx.execute(
-                    "INSERT OR REPLACE INTO enrich_cache(repo, key, summary, keywords) VALUES(?1, ?2, ?3, ?4)",
-                    params![repo.name, it.key, it.summary, it.keywords],
-                )?;
-                // By key, not id: a rebuild elsewhere (index, import) may have renumbered changes.
-                tx.execute(
-                    "UPDATE changes SET summary = ?1, keywords = ?2 WHERE repo_id = ?3 AND key = ?4",
-                    params![it.summary, it.keywords, rid, p.key],
-                )?;
-                tx.execute(
-                    "UPDATE changes_fts SET summary = ?1, keywords = ?2 WHERE rowid = (SELECT id FROM changes WHERE repo_id = ?3 AND key = ?4)",
-                    params![it.summary, it.keywords, rid, p.key],
-                )?;
-                n += 1;
+            let batches: Vec<&[Pending]> = round.chunks(BATCH).collect();
+            let replies: Vec<Result<Vec<Item>>> = std::thread::scope(|s| {
+                let handles: Vec<_> = batches.iter().map(|b| s.spawn(|| ask_split(&describe, repo, b))).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_else(|_| bail!("describing a batch panicked"))).collect()
+            });
+            // Store what every batch of the round described, then stop on the first that could not run.
+            let mut failed = None;
+            for (batch, reply) in batches.into_iter().zip(replies) {
+                match reply {
+                    Ok(items) => {
+                        let n = store(conn, repo, rid, batch, items)?;
+                        done += batch.len();
+                        progress(done, n);
+                    }
+                    Err(e) => {
+                        failed.get_or_insert(e);
+                    }
+                }
             }
-            // Anything Claude skipped gets an empty summary so the loop moves on.
-            for p in &batch {
-                tx.execute(
-                    "UPDATE changes SET summary = COALESCE(summary, '') WHERE repo_id = ?1 AND key = ?2",
-                    params![rid, p.key],
-                )?;
+            if let Some(e) = failed {
+                return Err(e);
             }
-            tx.commit()?;
-            done += batch.len();
-            progress(done, n);
         }
     }
     Ok(done)
+}
+
+/// Writes one batch's descriptions; returns how many there were.
+fn store(conn: &Connection, repo: &RepoConfig, rid: i64, batch: &[Pending], items: Vec<Item>) -> Result<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let mut n = 0;
+    for it in items {
+        let Some(p) = batch.iter().find(|p| p.key == it.key) else { continue };
+        tx.execute(
+            "INSERT OR REPLACE INTO enrich_cache(repo, key, summary, keywords) VALUES(?1, ?2, ?3, ?4)",
+            params![repo.name, it.key, it.summary, it.keywords],
+        )?;
+        // By key, not id: a rebuild elsewhere (index, import) may have renumbered changes.
+        tx.execute(
+            "UPDATE changes SET summary = ?1, keywords = ?2 WHERE repo_id = ?3 AND key = ?4",
+            params![it.summary, it.keywords, rid, p.key],
+        )?;
+        tx.execute(
+            "UPDATE changes_fts SET summary = ?1, keywords = ?2 WHERE rowid = (SELECT id FROM changes WHERE repo_id = ?3 AND key = ?4)",
+            params![it.summary, it.keywords, rid, p.key],
+        )?;
+        n += 1;
+    }
+    // Anything Claude skipped gets an empty summary so the loop moves on.
+    for p in batch {
+        tx.execute(
+            "UPDATE changes SET summary = COALESCE(summary, '') WHERE repo_id = ?1 AND key = ?2",
+            params![rid, p.key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(n)
 }
 
 fn pending(conn: &Connection, rid: i64, n: usize) -> Result<Vec<Pending>> {
@@ -172,7 +198,7 @@ fn pending(conn: &Connection, rid: i64, n: usize) -> Result<Vec<Pending>> {
 /// Asks for a batch; when the reply is not valid JSON, asks again in halves, down to single
 /// changes, which are skipped if they still fail. A failing CLI (sign-in, network) stops the run.
 fn ask_split(
-    describe: &mut impl FnMut(&RepoConfig, &[Pending]) -> Reply,
+    describe: &impl Fn(&RepoConfig, &[Pending]) -> Reply,
     repo: &RepoConfig,
     batch: &[Pending],
 ) -> Result<Vec<Item>> {
