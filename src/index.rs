@@ -26,6 +26,8 @@ static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
 static RELATED_WI_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)related work items?:\s*((?:#\d+[,\s]*)+)").unwrap());
 static HASH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)").unwrap());
+/// Another PR named in a subject: a revert or cherry-pick of it, or it merged on from another line.
+static QUOTED_PR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bPR\s*#?(\d+)\b").unwrap());
 
 /// Commits brought in by one merge, walked from its second parent, above which the merge is
 /// treated as a sync of two lines rather than a feature landing.
@@ -70,8 +72,21 @@ pub fn normalize_subject(subject: &str) -> String {
     s.trim().trim_end_matches(['.', '!']).to_lowercase()
 }
 
+/// PRs a subject names besides its own (`Merged PR n:`): what it reverts or copies.
+pub fn quoted_prs(subject: &str) -> Vec<i64> {
+    let own = pr_number(subject);
+    let stripped = PR_RE.replace(subject.trim(), "");
+    let mut prs: Vec<i64> =
+        QUOTED_PR_RE.captures_iter(&stripped).filter_map(|c| c[1].parse().ok()).filter(|p| Some(*p) != own).collect();
+    prs.sort_unstable();
+    prs.dedup();
+    prs
+}
+
 pub fn work_items(repo: &RepoConfig, subject: &str, body: &str) -> Vec<i64> {
-    let stripped = PR_RE.replace(subject, "");
+    let stripped = PR_RE.replace(subject.trim(), "");
+    // A quoted PR number is not a work item.
+    let stripped = QUOTED_PR_RE.replace_all(&stripped, " ");
     let mut ids: Vec<i64> = repo
         .work_item_patterns
         .iter()
@@ -305,6 +320,8 @@ struct Row {
     patch_id: Option<String>,
     pr: Option<i64>,
     wis: Vec<i64>,
+    /// Other PRs the subject names: a revert or cherry-pick of them joins their change.
+    quoted: Vec<i64>,
     /// For a merge: what it brought in, as git counts it; None when unknown or too many to store.
     brought: Option<HashSet<String>>,
     variant: bool,
@@ -347,23 +364,25 @@ fn link_by<K: std::hash::Hash + Eq>(dsu: &mut Dsu, keys: impl Iterator<Item = (u
 pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -> Result<usize> {
     let rows: Vec<Row> = {
         let mut st = conn.prepare(
-            "SELECT sha, parents, time, subject, norm_subject, files, patch_id, pr, work_items, brought FROM commits c
+            "SELECT sha, parents, time, subject, norm_subject, files, patch_id, pr, body, brought FROM commits c
              WHERE repo_id = ?1 AND EXISTS(SELECT 1 FROM branch_commits bc JOIN branches b ON b.id = bc.branch_id
                                           WHERE b.repo_id = ?1 AND bc.sha = c.sha)",
         )?;
         st.query_map([repo_id], |r| {
             let parents: String = r.get(1)?;
-            let wis: String = r.get::<_, Option<String>>(8)?.unwrap_or_default();
+            // Work items are read again from the message, so a parsing fix reaches commits already indexed.
+            let (subject, body): (String, Option<String>) = (r.get(3)?, r.get(8)?);
             Ok(Row {
                 sha: r.get(0)?,
                 parents: parents.split_whitespace().map(str::to_string).collect(),
                 time: r.get(2)?,
-                subject: r.get(3)?,
+                wis: work_items(repo, &subject, body.as_deref().unwrap_or_default()),
+                quoted: quoted_prs(&subject),
+                subject,
                 norm: r.get(4)?,
                 files: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
                 patch_id: r.get(6)?,
                 pr: r.get(7)?,
-                wis: wis.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
                 brought: r
                     .get::<_, Option<String>>(9)?
                     .filter(|b| b != "*")
@@ -402,7 +421,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
     // Sync merges take no part in any link: what they name is the work of others.
     let linkable = || rows.iter().enumerate().filter(|(_, r)| !r.sync);
     link_by(&mut dsu, linkable().filter(|(_, r)| !r.wide).flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
-    link_by(&mut dsu, linkable().filter_map(|(i, r)| r.pr.map(|p| (i, p))));
+    link_by(&mut dsu, linkable().flat_map(|(i, r)| r.pr.iter().chain(&r.quoted).map(move |p| (i, *p))));
     link_by(&mut dsu, linkable().filter_map(|(i, r)| r.patch_id.clone().map(|p| (i, p))));
     // Same subject links a replay to its original only when they touch a file in common:
     // short generic subjects ("use constants", "format") are shared by unrelated work.
@@ -485,7 +504,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                     (SELECT keywords FROM enrich_cache WHERE repo = ?9 AND key = ?2))",
         )?;
         let mut upd_commit = tx.prepare(
-            "UPDATE commits SET change_id = ?1, class_id = ?2, variant = ?3 WHERE repo_id = ?4 AND sha = ?5",
+            "UPDATE commits SET change_id = ?1, class_id = ?2, variant = ?3, work_items = ?6 WHERE repo_id = ?4 AND sha = ?5",
         )?;
         let mut upd_variant = tx.prepare("UPDATE changes SET variant = 1 WHERE id = ?1")?;
         let mut ins_fts = tx.prepare(
@@ -571,7 +590,8 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
             let class_of: HashMap<usize, i64> =
                 class_members.iter().enumerate().map(|(k, &i)| (i, cdsu.find(k) as i64)).collect();
             for &i in &members {
-                upd_commit.execute(params![change_id, class_of.get(&i), rows[i].variant, repo_id, rows[i].sha])?;
+                let wis = rows[i].wis.iter().map(|w| w.to_string()).collect::<Vec<_>>().join(" ");
+                upd_commit.execute(params![change_id, class_of.get(&i), rows[i].variant, repo_id, rows[i].sha, wis])?;
             }
             // Variant-only: every part of the work is, or the change itself says so.
             if class_members.iter().all(|&i| rows[i].variant) || repo.is_variant_subject(&title) {
