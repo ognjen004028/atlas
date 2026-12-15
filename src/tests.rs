@@ -316,6 +316,120 @@ fn titles_from_azure_devops_rest() {
 }
 
 #[test]
+fn sync_merges_do_not_glue_changes_together() {
+    let f = fixture("sync-merges");
+    let r = &f.repo;
+    // A feature PR on main: its merge and commit stay one change.
+    git(r, &["checkout", "-q", "-b", "feat-f", "main"]);
+    commit(r, "theme.txt", "dark mode\n", "feat: 345678 dark mode toggle");
+    git(r, &["checkout", "-q", "main"]);
+    git(r, &["merge", "-q", "--no-ff", "feat-f", "-m", "Merged PR 10: feat: 345678 dark mode toggle"]);
+    after_a_second();
+    // Sync PR 21 brings main into release and lists every work item it carries.
+    git(r, &["checkout", "-q", "-b", "sync-1", "release"]);
+    git(r, &["merge", "-q", "--no-ff", "-X", "ours", "main", "-m", "Merge branch 'main' into sync-1"]);
+    git(r, &["checkout", "-q", "release"]);
+    let m21 = ["Merged PR 21: Update Release with the latest from main", "Related work items: #123456, #345678"];
+    git(r, &["merge", "-q", "--no-ff", "sync-1", "-m", m21[0], "-m", m21[1]]);
+    after_a_second();
+    // Sync PR 22, same subject, carries a fix made on the sync branch itself.
+    git(r, &["checkout", "-q", "-b", "sync-2", "release"]);
+    commit(r, "libs.txt", "no cycle\n", "refactor: break the circular dependency between the spa libraries");
+    git(r, &["checkout", "-q", "release"]);
+    let m22 = ["Merged PR 22: Update Release with the latest from main", "Related work items: #999999"];
+    git(r, &["merge", "-q", "--no-ff", "sync-2", "-m", m22[0], "-m", m22[1]]);
+    git(r, &["checkout", "-q", "main"]);
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+
+    let hits = query::search(&conn, &f.cfg, "circular dependency", Some("demo"), 10).unwrap();
+    assert_eq!(hits[0]["title"], "refactor: break the circular dependency between the spa libraries", "{hits:#}");
+    assert!(hits[0]["key"].as_str().unwrap().starts_with("c:"), "{:#}", hits[0]);
+    assert_eq!(status_on(&conn, &f.cfg, "circular dependency", "release"), Status::Direct);
+    assert_eq!(status_on(&conn, &f.cfg, "circular dependency", "main"), Status::Missing);
+
+    let feat = query::where_is(&conn, &f.cfg, "345678", Some("demo")).unwrap();
+    assert_eq!(feat[0]["prs"].as_array().unwrap().len(), 1, "{:#}", feat[0]);
+    assert_eq!(feat[0]["prs"][0]["id"], "10");
+    assert_ne!(feat[0]["id"], hits[0]["id"]);
+    assert_eq!(status_on(&conn, &f.cfg, "345678", "release"), Status::Direct);
+
+    let syncs: i64 =
+        conn.query_row("SELECT COUNT(*) FROM changes WHERE title LIKE 'Update Release%'", [], |r| r.get(0)).unwrap();
+    assert_eq!(syncs, 0, "a sync merge is not a change of its own");
+}
+
+#[test]
+fn generic_subjects_and_borrowed_prs_stay_apart() {
+    let f = fixture("generic");
+    let r = &f.repo;
+    // Same generic subject, no file in common: two pieces of work.
+    commit(r, "a.txt", "a\n", "refactor: use constants here");
+    commit(r, "b.txt", "b\n", "refactor: use constants here");
+    // PR 30 lands on an untracked line; a feature branch takes that line in, then PR 31 lands it on main.
+    git(r, &["checkout", "-q", "-b", "rel17", "main"]);
+    git(r, &["checkout", "-q", "-b", "fix-x"]);
+    commit(r, "x.txt", "x\n", "fix: tidy the todo list");
+    git(r, &["checkout", "-q", "rel17"]);
+    git(r, &["merge", "-q", "--no-ff", "fix-x", "-m", "Merged PR 30: fix: tidy the todo list"]);
+    git(r, &["checkout", "-q", "-b", "feat-y", "main"]);
+    commit(r, "y.txt", "y\n", "feat: show the unread count badge");
+    git(r, &["merge", "-q", "--no-ff", "rel17", "-m", "Merge branch 'rel17' into feat-y"]);
+    git(r, &["checkout", "-q", "main"]);
+    git(r, &["merge", "-q", "--no-ff", "feat-y", "-m", "Merged PR 31: feat: show the unread count badge"]);
+
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let change_of = |subject: &str| -> Vec<i64> {
+        let mut st = conn.prepare("SELECT change_id FROM commits WHERE subject = ?1 ORDER BY time").unwrap();
+        st.query_map([subject], |r| r.get(0)).unwrap().map(Result::unwrap).collect()
+    };
+    let generic = change_of("refactor: use constants here");
+    assert_eq!(generic.len(), 2);
+    assert_ne!(generic[0], generic[1]);
+    let x = change_of("fix: tidy the todo list")[0];
+    let y = change_of("feat: show the unread count badge")[0];
+    assert_ne!(x, y, "PR 31 does not take PR 30 along");
+    assert_eq!(change_of("Merged PR 30: fix: tidy the todo list")[0], x);
+    assert_eq!(change_of("Merged PR 31: feat: show the unread count badge")[0], y);
+}
+
+#[test]
+fn sync_merge_subjects() {
+    let f = fixture("sync-subjects");
+    let repo = &f.cfg.repos[0];
+    let sync = |s: &str| index::is_sync_merge(repo, s, true, 1);
+    for s in [
+        "Merged PR 1: Update Release 5 with the latest from main",
+        "Merged PR 2: 2024-04-22 Sync with main",
+        "Merged PR 3: Dev/sync with main",
+        "Merged PR 4: Sync release 5 into without auth",
+        "Merged PR 5: Merge/main into r5",
+        "Merged PR 6: Bring Release 4 into Release 3 and 4",
+        "Merged PR 7: Merge Releases 2.1 and 5",
+        "Merged PR 8: Main merged to r6",
+        "Merged PR 9: Update Hotfix Branch",
+    ] {
+        assert!(sync(s), "{s}");
+    }
+    for s in [
+        "Merged PR 11: Add timeout property to logger, removing sync-over-async",
+        "Merged PR 12: Use Upstream Mirrors with Auto Sync",
+        "Merged PR 13: merge wrong namespace fix",
+        "Merged PR 14: Update CacheSync Field Names",
+        "Merged PR 15: perf: make async and add indexes",
+        "Merged PR 16: feat: 345678 dark mode toggle",
+    ] {
+        assert!(!sync(s), "{s}");
+    }
+    // A squash-merged PR reads the same; a plain commit never counts; nor a merge naming many work items.
+    assert!(index::is_sync_merge(repo, "Merged PR 2: sync with main", false, 0));
+    assert!(!index::is_sync_merge(repo, "fix: sync with main after login", false, 0));
+    assert!(index::is_sync_merge(repo, "Merged PR 17: Release 16", true, 40));
+}
+
+#[test]
 fn port_takes_pr_merges_from_one_source_line() {
     let mut f = fixture("port-prs");
     let r = &f.repo;

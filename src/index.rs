@@ -3,8 +3,10 @@
 //! A *change* is one piece of work as people talk about it: a work item, else a pull request,
 //! else a commit. Commits are grouped with a union-find over four links: shared work item,
 //! shared PR, shared patch-id, shared normalised subject (the subject link is what pairs a
-//! release line with a twin it is replayed into, where SHA and patch-id differ). A PR merge is also linked to
-//! the commits it brought in. Within a change, commits that are copies of each other form a
+//! release line with a twin it is replayed into, where SHA and patch-id differ, so it needs a
+//! file in common). A PR merge is also linked to the commits it brought in. A *sync* merge (main
+//! into a release, a roll-up naming many work items) takes no part in any link: it carries
+//! the work of others. Within a change, commits that are copies of each other form a
 //! *class*; a change is fully on a branch when every class has a commit there.
 
 use crate::config::RepoConfig;
@@ -27,6 +29,23 @@ static HASH_ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"#(\d+)").unwr
 /// Commits brought in by one merge, walked from its second parent, above which the merge is
 /// treated as a sync of two lines rather than a feature landing.
 const MAX_MERGE_WALK: usize = 60;
+
+/// Work items a merge may name and still be one piece of work. A sync PR lists those of
+/// everything it carries.
+const MAX_MERGE_WORK_ITEMS: usize = 5;
+
+/// A merge subject (without its `Merged PR n:` prefix) that reads like a sync of two lines.
+static SYNC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let line = r"(main|master|dev|develop|development|release|r\d+|hotfix)";
+    Regex::new(&format!(
+        concat!(
+            r"(?i)\bsync(ed|ing)?\s+(with|from|to|into|{line})\b|\bwith (the )?(latest|{line})\b|^merge/|",
+            r"^merge\b.*\b(into|to|with|and)\b|\bmerged? (from |to |into )?{line}\b|^update {line}\b|^bring\b.*\binto\b|\binto {line}\b"
+        ),
+        line = line
+    ))
+    .unwrap()
+});
 
 pub fn pr_number(subject: &str) -> Option<i64> {
     PR_RE.captures(subject).and_then(|c| c[1].parse().ok())
@@ -58,6 +77,17 @@ pub fn work_items(repo: &RepoConfig, subject: &str, body: &str) -> Vec<i64> {
 
 fn linkable_subject(repo: &RepoConfig, norm: &str, subject: &str, is_merge: bool) -> bool {
     norm.len() >= 12 && !is_merge_like(subject, is_merge) && !repo.ignore_subjects.is_match(subject)
+}
+
+/// A merge that syncs two lines (or rolls many pieces of work up) rather than landing one piece
+/// of work: it takes no part in any link and is not a change of its own.
+pub(crate) fn is_sync_merge(repo: &RepoConfig, subject: &str, is_merge: bool, work_items: usize) -> bool {
+    // A squash-merged PR has one parent but still reads as the sync it was.
+    if !is_merge && pr_number(subject).is_none() {
+        return false;
+    }
+    let s = PR_RE.replace(subject.trim(), "");
+    work_items > MAX_MERGE_WORK_ITEMS || SYNC_RE.is_match(&s) || repo.ignore_subjects.is_match(&s)
 }
 
 fn is_merge_like(subject: &str, is_merge: bool) -> bool {
@@ -207,6 +237,7 @@ struct Row {
     pr: Option<i64>,
     wis: Vec<i64>,
     variant: bool,
+    sync: bool,
 }
 
 struct Dsu(Vec<usize>);
@@ -262,6 +293,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                 pr: r.get(7)?,
                 wis: wis.split_whitespace().filter_map(|w| w.parse().ok()).collect(),
                 variant: false,
+                sync: false,
             })
         })?
         .collect::<Result<_, _>>()?
@@ -269,6 +301,7 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
     let mut rows = rows;
     for r in &mut rows {
         r.variant = repo.is_variant_subject(&r.subject) || repo.is_variant_files(r.files.lines());
+        r.sync = is_sync_merge(repo, &r.subject, r.parents.len() > 1, r.wis.len());
     }
     let rows = rows;
     let idx: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.sha.as_str(), i)).collect();
@@ -288,20 +321,33 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
 
     let n = rows.len();
     let mut dsu = Dsu::new(n);
-    link_by(&mut dsu, rows.iter().enumerate().flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
-    link_by(&mut dsu, rows.iter().enumerate().filter_map(|(i, r)| r.pr.map(|p| (i, p))));
-    link_by(&mut dsu, rows.iter().enumerate().filter_map(|(i, r)| r.patch_id.clone().map(|p| (i, p))));
-    link_by(
-        &mut dsu,
-        rows.iter()
-            .enumerate()
-            .filter(|(_, r)| linkable_subject(repo, &r.norm, &r.subject, r.parents.len() > 1))
-            .map(|(i, r)| (i, r.norm.clone())),
-    );
+    // Sync merges take no part in any link: what they name is the work of others.
+    let linkable = || rows.iter().enumerate().filter(|(_, r)| !r.sync);
+    link_by(&mut dsu, linkable().flat_map(|(i, r)| r.wis.iter().map(move |w| (i, *w))));
+    link_by(&mut dsu, linkable().filter_map(|(i, r)| r.pr.map(|p| (i, p))));
+    link_by(&mut dsu, linkable().filter_map(|(i, r)| r.patch_id.clone().map(|p| (i, p))));
+    // Same subject links a replay to its original only when they touch a file in common:
+    // short generic subjects ("use constants", "format") are shared by unrelated work.
+    {
+        let mut by_subject: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, r) in linkable().filter(|(_, r)| linkable_subject(repo, &r.norm, &r.subject, r.parents.len() > 1)) {
+            by_subject.entry(r.norm.as_str()).or_default().push(i);
+        }
+        for same in by_subject.values().filter(|v| v.len() > 1) {
+            let files: Vec<HashSet<&str>> = same.iter().map(|&i| rows[i].files.lines().collect()).collect();
+            for a in 0..same.len() {
+                for b in a + 1..same.len() {
+                    if !files[a].is_disjoint(&files[b]) {
+                        dsu.union(same[a], same[b]);
+                    }
+                }
+            }
+        }
+    }
 
     // A merge is linked to the short side branch it brought in (a PR or a feature branch).
     for (i, r) in rows.iter().enumerate() {
-        if r.parents.len() < 2 {
+        if r.parents.len() < 2 || r.sync {
             continue;
         }
         let mut seen = HashSet::new();
@@ -313,11 +359,22 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                 continue;
             }
             let Some(&j) = idx.get(sha) else { continue };
-            members.push(j);
-            if members.len() > MAX_MERGE_WALK {
+            // Every commit walked counts: a merge that brings in a whole line is a sync.
+            if seen.len() > MAX_MERGE_WALK {
                 too_big = true;
                 break;
             }
+            // Another PR's merge means the walk reached a line where PRs land: it stops there.
+            // A sync on the branch itself (main merged in) is stepped over along its first parent,
+            // without what it brought in.
+            if rows[j].parents.len() > 1 && rows[j].pr.is_some() && rows[j].pr != r.pr {
+                continue;
+            }
+            if rows[j].sync {
+                stack.extend(rows[j].parents.first().map(String::as_str));
+                continue;
+            }
+            members.push(j);
             stack.extend(rows[j].parents.iter().map(String::as_str));
         }
         if !too_big {
@@ -362,7 +419,9 @@ pub fn rebuild_changes(conn: &mut Connection, repo: &RepoConfig, repo_id: i64) -
                 .copied()
                 .filter(|&i| {
                     let r = &rows[i];
-                    !(is_merge_like(&r.subject, r.parents.len() > 1) || repo.ignore_subjects.is_match(&r.subject))
+                    !(r.sync
+                        || is_merge_like(&r.subject, r.parents.len() > 1)
+                        || repo.ignore_subjects.is_match(&r.subject))
                 })
                 .collect();
             if real.is_empty() {
