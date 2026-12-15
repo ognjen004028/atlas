@@ -96,7 +96,7 @@ atlas titles                                  # work item titles from Azure DevO
 
 Indexing is incremental: only branches whose tip moved are re-read, and only commits that are new get their metadata and patch-id. `serve` and `mcp` catch up on start, without fetching.
 
-`enrich` runs `claude -p` with no tools and no session saved, 20 changes per call. Results are cached per change key, so they survive re-indexing. It needs a signed-in Claude CLI: run `claude auth login` once, or `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`.
+`enrich` runs `claude -p` with no tools and no session saved, 20 changes per call and 4 calls at a time (`enrich_parallel` in `atlas.toml`, 1 to 16). Results are cached per change key, so they survive re-indexing. It needs a signed-in Claude CLI: run `claude auth login` once, or `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`.
 
 ## Filters
 

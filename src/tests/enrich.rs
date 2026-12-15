@@ -6,6 +6,8 @@ use crate::config::RepoConfig;
 use crate::enrich::{self, Item, Pending, Reply};
 use crate::{db, index, query};
 use serde_json::json;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn describe_all(batch: &[Pending]) -> Vec<Item> {
     batch
@@ -25,7 +27,7 @@ fn describes_newest_first_up_to_the_limit() {
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
     assert_eq!(enrich::pending_count(&conn).unwrap(), 6);
 
-    let mut seen: Vec<Vec<String>> = Vec::new();
+    let seen: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
     let mut progress = Vec::new();
     let done = enrich::run_with(
         &conn,
@@ -36,11 +38,12 @@ fn describes_newest_first_up_to_the_limit() {
             assert_eq!(repo.name, "demo");
             let first = &batch[0];
             assert!(!first.subjects.is_empty() && !first.files.is_empty(), "{} has its commits and files", first.key);
-            seen.push(batch.iter().map(|p| p.key.clone()).collect());
+            seen.lock().unwrap().push(batch.iter().map(|p| p.key.clone()).collect());
             Ok(Ok(describe_all(batch)))
         },
     )
     .unwrap();
+    let seen = seen.into_inner().unwrap();
     assert_eq!(done, 4);
     assert_eq!(seen.len(), 1, "one batch of four");
     assert_eq!(progress, [(4, 4)]);
@@ -70,14 +73,14 @@ fn unusable_replies_are_asked_again_in_halves() {
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
     let bad = query::where_is(&conn, &f.cfg, "excel", None).unwrap()[0]["key"].as_str().unwrap().to_string();
 
-    let mut batches: Vec<Vec<String>> = Vec::new();
+    let batches: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
     let done = enrich::run_with(
         &conn,
         &f.cfg,
         200,
         |_, _| {},
         |_: &RepoConfig, batch: &[Pending]| -> Reply {
-            batches.push(batch.iter().map(|p| p.key.clone()).collect());
+            batches.lock().unwrap().push(batch.iter().map(|p| p.key.clone()).collect());
             if batch.iter().any(|p| p.key == bad) {
                 return Ok(Err("no JSON array in the reply".into()));
             }
@@ -85,6 +88,7 @@ fn unusable_replies_are_asked_again_in_halves() {
         },
     )
     .unwrap();
+    let batches = batches.into_inner().unwrap();
     assert_eq!(done, 6);
     assert_eq!(batches[0].len(), 6);
     // Where the bad change sits in the batch (changes in the same second have no fixed order) decides which halves
@@ -109,19 +113,19 @@ fn a_failing_describer_stops_the_run_and_stores_nothing() {
     let f = fixture("enrich-fail");
     let mut conn = db::open(&f.cfg.db).unwrap();
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
-    let mut calls = 0;
+    let calls = AtomicUsize::new(0);
     let err = enrich::run_with(
         &conn,
         &f.cfg,
         200,
         |_, _| {},
         |_: &RepoConfig, _: &[Pending]| -> Reply {
-            calls += 1;
+            calls.fetch_add(1, Ordering::SeqCst);
             anyhow::bail!("claude failed: not signed in")
         },
     )
     .unwrap_err();
-    assert_eq!(calls, 1);
+    assert_eq!(calls.into_inner(), 1);
     assert!(format!("{err:#}").contains("not signed in"));
     assert_eq!(enrich::pending_count(&conn).unwrap(), 6);
 }
@@ -177,4 +181,83 @@ fn reads_the_cli_envelope() {
     );
     assert_eq!(outer(false, "", "  Invalid API key\n"), "claude failed: Invalid API key");
     assert_eq!(outer(false, &envelope("", true), "auth expired"), "claude failed: auth expired");
+}
+
+/// The fixture plus `n` more changes, enough for several batches of 20.
+fn many_changes(name: &str, n: usize, parallel: usize) -> (super::Fixture, rusqlite::Connection) {
+    let mut f = fixture(name);
+    for i in 0..n {
+        commit(&f.repo, &format!("extra{i}.txt"), "x\n", &format!("feat: extra change number {i}"));
+    }
+    f.cfg.enrich_parallel = parallel;
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    (f, conn)
+}
+
+/// Describes every batch slowly and returns the most calls that were in flight at once.
+fn peak_in_flight(f: &super::Fixture, conn: &rusqlite::Connection) -> (usize, usize) {
+    let (now, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = enrich::run_with(
+        conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, b: &[Pending]| -> Reply {
+            peak.fetch_max(now.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            now.fetch_sub(1, Ordering::SeqCst);
+            Ok(Ok(describe_all(b)))
+        },
+    )
+    .unwrap();
+    (done, peak.into_inner())
+}
+
+#[test]
+fn batches_are_described_in_parallel() {
+    // 6 + 45 changes: three batches of 20, 20 and 11.
+    let (f, conn) = many_changes("enrich-parallel", 45, 4);
+    let mut progress = Vec::new();
+    let done = enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |d, n| progress.push((d, n)),
+        |_: &RepoConfig, b: &[Pending]| -> Reply { Ok(Ok(describe_all(b))) },
+    )
+    .unwrap();
+    assert_eq!(done, 51);
+    assert_eq!(progress.len(), 3, "one step per batch: {progress:?}");
+    assert_eq!(progress.last(), Some(&(51, 11)));
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 0);
+
+    let (f, conn) = many_changes("enrich-parallel-peak", 45, 4);
+    assert_eq!(peak_in_flight(&f, &conn), (51, 3), "all three batches at once");
+    let (f, conn) = many_changes("enrich-serial", 45, 1);
+    assert_eq!(peak_in_flight(&f, &conn), (51, 1), "enrich_parallel = 1 asks one at a time");
+}
+
+#[test]
+fn a_failing_batch_keeps_what_the_rest_of_its_round_described() {
+    let (f, conn) = many_changes("enrich-partial", 45, 4);
+    let calls = AtomicUsize::new(0);
+    let err = enrich::run_with(
+        &conn,
+        &f.cfg,
+        200,
+        |_, _| {},
+        |_: &RepoConfig, b: &[Pending]| -> Reply {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // The short last batch cannot run; the two full ones can.
+            if b.len() < 20 {
+                anyhow::bail!("claude failed: network");
+            }
+            Ok(Ok(describe_all(b)))
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("network"));
+    assert_eq!(calls.into_inner(), 3, "no new round after the failure");
+    assert_eq!(enrich::pending_count(&conn).unwrap(), 11);
 }

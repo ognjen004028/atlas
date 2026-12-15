@@ -10,6 +10,8 @@ pub struct RawConfig {
     pub since: Option<String>,
     pub claude_bin: Option<String>,
     pub enrich_model: Option<String>,
+    /// Batches `atlas enrich` describes at once (default 4).
+    pub enrich_parallel: Option<usize>,
     /// Template for the "Port" link: {repo} {key} {branch} {shas}
     pub porter_url: Option<String>,
     pub port: Option<u16>,
@@ -66,6 +68,7 @@ pub struct Config {
     pub since: String,
     pub claude_bin: Option<String>,
     pub enrich_model: String,
+    pub enrich_parallel: usize,
     pub porter_url: Option<String>,
     pub port: u16,
     pub check_updates: bool,
@@ -249,6 +252,7 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
         since: raw.since.unwrap_or_else(|| "12 months ago".into()),
         claude_bin: raw.claude_bin.filter(|s| !s.is_empty()),
         enrich_model: raw.enrich_model.unwrap_or_else(|| "haiku".into()),
+        enrich_parallel: raw.enrich_parallel.unwrap_or(4).clamp(1, 16),
         porter_url: raw.porter_url.filter(|s| !s.is_empty()),
         port: raw.port.unwrap_or(4377),
         check_updates: raw.check_updates.unwrap_or(true),
