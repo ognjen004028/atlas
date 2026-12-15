@@ -2,6 +2,15 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.3.1] - 2026-12-15
+
+### Fixed
+- A commit that reached a line through a sync pull request ("update release with the latest from main") now gets its
+  own card and shows the line it reached. Sync and roll-up merges no longer link the work they carry, so they stop
+  gluing unrelated changes into one oversized card that search could not find. A pull request merge no longer takes
+  other pull requests along, and two commits with the same generic subject are linked only when they touch a file in
+  common. Indexes regroup on the next `atlas index`; run `atlas enrich` afterwards to describe the regrouped cards.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
