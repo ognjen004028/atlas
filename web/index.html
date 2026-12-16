@@ -8,7 +8,11 @@
 </head>
 <body>
 <header>
-  <div class="brand">Atlas <span>where a feature lives</span></div>
+  <div class="brand">
+    <span class="name">Atlas</span>
+    <a class="ver" href="https://github.com/ognjen004028/atlas/releases/tag/v{{version}}" target="_blank" title="Release notes for this version">{{version}}</a>
+    <button id="update-open" class="link" aria-expanded="false" aria-controls="update" hidden></button>
+  </div>
   <nav>
     <button data-tab="search" class="on">Search</button>
     <button data-tab="matrix">Matrix</button>
@@ -17,30 +21,30 @@
   </nav>
   <div class="tools">
     <select id="repo" title="Repository"></select>
-    <button id="btn-index" title="git fetch --all, then index moved branches">Fetch &amp; index</button>
+    <button id="btn-index" title="git fetch --all, then index moved branches">Fetch and index</button>
     <button id="btn-import" title="Work item titles from a CSV export of a query (ID and Title columns)">Import titles</button>
     <input id="csv" type="file" accept=".csv,text/csv" hidden>
     <button id="btn-enrich" title="Have Claude describe changes so search finds them by meaning">Describe</button>
   </div>
-</header>
-<div id="job" hidden>
-  <div class="job-bar">
-    <span class="job-state" aria-hidden="true"></span>
-    <button id="job-toggle" aria-expanded="false" aria-controls="job-log" title="Show the steps of this job and the ones before it"><span id="job-msg"></span><span id="job-time"></span></button>
-    <button id="job-close" title="Hide until the next job" aria-label="Hide">×</button>
+  <div id="console">
+    <button id="job-toggle" aria-expanded="false" aria-controls="job-log" title="Show the steps of this job and the ones before it">
+      <span class="job-state" aria-hidden="true"></span><span id="job-msg">Ready</span><span id="job-time"></span><span class="chev" aria-hidden="true"></span>
+    </button>
+    <ol id="job-log" hidden></ol>
   </div>
-  <ol id="job-log" hidden></ol>
-</div>
-<div id="update" hidden>
-  <span id="update-msg"></span>
-  <details id="update-notes"><summary>What's new</summary><pre></pre></details>
-  <button id="update-go" class="primary" title="Download the new release, check it and put it in place of this binary">Update</button>
-  <button id="update-hide" title="Hide until the next release" aria-label="Hide">×</button>
-</div>
+  <div id="update" class="drop" hidden>
+    <p id="update-msg"></p>
+    <pre id="update-notes"></pre>
+    <div class="drop-actions">
+      <button id="update-go" class="primary" title="Download the new release, check it and put it in place of this binary">Update</button>
+      <button id="update-hide" title="Hide until the next release">Not now</button>
+    </div>
+  </div>
+</header>
 
 <main>
   <section id="tab-search">
-    <input id="q" type="search" placeholder="What does it do? e.g. watermark on pdf, export to excel, 123456, PR 4021" autofocus>
+    <input id="q" type="search" placeholder="What does it do? Try watermark on pdf, 123456 or PR 4021" autofocus>
     <div class="filters" id="filters-search"></div>
     <p id="search-count" class="hint count" hidden></p>
     <div id="results"></div>
@@ -52,7 +56,7 @@
       <label><input id="missing" type="checkbox"> only where something is missing</label>
     </div>
     <div class="filters" id="filters-matrix"></div>
-    <div class="legend"><span class="st direct">✓</span> on branch <span class="st cp">✓cp</span> copied <span class="st partial">◐</span> partly <span class="st missing">✗</span> missing <span class="st na">–</span> not expected (variant only) <span class="env-key">PROD</span> environment</div>
+    <div class="legend"><span><i class="dot direct"></i> on it</span><span><i class="dot partial"></i> partly</span><span><i class="dot missing"></i> missing</span><span><i class="dot na"></i> not expected</span></div>
     <p id="matrix-count" class="hint count" hidden></p>
     <div id="matrix" class="scroll"></div>
   </section>
@@ -63,7 +67,7 @@
       <button id="btn-compare">Compare</button>
       <button id="btn-copy" hidden>Copy cherry-picks</button>
     </div>
-    <p class="hint">First-parent commits of the left side that the right side does not have, oldest first. A commit counts as there when the right side has one with the same patch-id or subject. Either side can be an environment.</p>
+    <p class="hint">Commits on the left that the right doesn't have, by patch or subject, oldest first.</p>
     <div id="compare"></div>
   </section>
 
@@ -72,7 +76,7 @@
       <code id="set-path"></code>
       <span id="set-state"></span>
       <button id="set-revert" title="Throw away unsaved changes and load the file again">Revert</button>
-      <button id="set-save" class="primary" title="Write atlas.toml, put it in force and index (Ctrl+S)">Save &amp; reload</button>
+      <button id="set-save" class="primary" title="Write atlas.toml, put it in force and index (Ctrl+S)">Save and reload</button>
     </div>
     <div id="set-msg" hidden></div>
     <div class="set-grid">
@@ -82,12 +86,12 @@
         <div id="set-patterns"></div>
         <h4>Branches in git</h4>
         <div class="row">
-          <input id="set-filter" type="search" placeholder="Filter, e.g. release">
+          <input id="set-filter" type="search" placeholder="Filter, for example release">
           <label><input id="set-untracked" type="checkbox" checked> untracked only</label>
         </div>
         <div id="set-refs"></div>
         <h4>Twins</h4>
-        <p class="hint">Two lines that get the same work replayed into each other, the line with the extra variant first. Check tells replayed lines from a line that merges the other in, which needs no pair.</p>
+        <p class="hint">Two lines that get the same work replayed into each other, the one with the extra variant first.</p>
         <div id="set-twins"></div>
         <div class="row">
           <select id="twin-a" title="Variant line"></select><span class="arrow">+</span><select id="twin-b" title="Base line"></select>
@@ -97,7 +101,7 @@
         <h4>Environments</h4>
         <div id="set-envs"></div>
         <div class="row">
-          <input id="env-name" placeholder="Name, e.g. PROD" size="12">
+          <input id="env-name" placeholder="Name, for example PROD" size="12">
           <input id="env-ref" placeholder="Branch, tag or sha" list="env-refs">
           <datalist id="env-refs"></datalist>
           <button id="env-add">Add</button>
@@ -112,7 +116,7 @@
 </main>
 
 <aside id="detail" hidden>
-  <button id="close" title="Close">×</button>
+  <button id="close" title="Close (Esc)" aria-label="Close">×</button>
   <div id="detail-body"></div>
 </aside>
 
