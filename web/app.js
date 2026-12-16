@@ -189,7 +189,13 @@ const WORDS = [
   ['na', 'not expected on'],
 ];
 const FIELDS = ['since', 'before', 'author', 'variant', 'wi_type', 'wi_state'];
-const blankFilter = () => ({ has: [], since: '', before: '', author: '', variant: '', wi_type: '', wi_state: '', hide: [] });
+const blankFilter = () => ({ has: [], since: '', before: '', author: '', variant: '', wi_type: '', wi_state: '', hide: [], sort: '' });
+// The orders each tab offers, its default first (sent as no sort at all). Search ranks by match; the matrix has no
+// ranking, so it starts with the newest.
+const SORTS = {
+  search: [['', 'Best match'], ['newest', 'Newest first'], ['oldest', 'Oldest first'], ['title', 'Title A to Z'], ['missing', 'Most missing']],
+  matrix: [['', 'Newest first'], ['oldest', 'Oldest first'], ['title', 'Title A to Z'], ['missing', 'Most missing']],
+};
 const F = { search: blankFilter(), matrix: blankFilter() };
 let facets = { authors: [], types: [], states: [] };
 const conds = (f) => f.has.filter(([w, b]) => w && b);
@@ -201,6 +207,7 @@ function filterParams(tab) {
   const has = conds(f).map(([w, b]) => `${w}@${b}`).join(',');
   if (has) p.set('has', has);
   for (const k of FIELDS) if (f[k]) p.set(k, f[k]);
+  if (f.sort) p.set('sort', f.sort);
   return p;
 }
 
@@ -275,6 +282,7 @@ function renderFilters(tab) {
       <button class="ftoggle" aria-expanded="${open}">Filters <span class="fcount"></span></button>
       <span class="fsummary"></span>
       <button class="fclear" title="Remove every filter">Clear filters</button>
+      <select class="fsort" data-sort aria-label="Sort by" title="Sort by">${opts(SORTS[tab], f.sort)}</select>
     </div>
     <div class="fpanel"${open ? '' : ' hidden'}>
       <div class="frow"><label>Status</label><div class="conds">${rows}<button class="add" title="Every condition must hold">+ condition</button></div></div>
@@ -318,7 +326,7 @@ for (const tab of ['search', 'matrix']) {
       renderFilters(tab);
       applyFilters(tab, true);
     } else if (e.target.closest('.fclear')) {
-      F[tab] = blankFilter();
+      F[tab] = { ...blankFilter(), sort: f.sort };
       renderFilters(tab);
       applyFilters(tab, true);
     }
@@ -326,7 +334,8 @@ for (const tab of ['search', 'matrix']) {
   const onEdit = (e) => {
     const f = F[tab];
     const t = e.target;
-    if (t.dataset.k) f[t.dataset.k] = t.value.trim();
+    if ('sort' in t.dataset) f.sort = t.value;
+    else if (t.dataset.k) f[t.dataset.k] = t.value.trim();
     else if (t.dataset.c) f.has[+t.closest('.cond').dataset.i][t.dataset.c === 'w' ? 0 : 1] = t.value;
     else if (t.dataset.col) f.hide = t.checked ? f.hide.filter((c) => c !== t.dataset.col) : [...f.hide, t.dataset.col];
     else return;
@@ -372,6 +381,7 @@ function readHash() {
     f.has = (p.get('has') || '').split(',').filter((c) => c.includes('@')).map((c) => [c.slice(0, c.indexOf('@')), c.slice(c.indexOf('@') + 1)]);
     for (const k of FIELDS) f[k] = p.get(k) || '';
     f.hide = (p.get('hide') || '').split(',').filter(Boolean);
+    f.sort = SORTS[tab].some(([v]) => v && v === p.get('sort')) ? p.get('sort') : '';
     F[tab] = f;
     renderFilters(tab);
     if (tab === 'search') $('#q').value = p.get('q') || '';
@@ -511,7 +521,8 @@ async function loadMatrix() {
     const shown = m.branches.map((b, i) => i).filter((i) => !F.matrix.hide.includes(m.branches[i]));
     const count = $('#matrix-count');
     count.hidden = false;
-    count.textContent = m.total > m.rows.length ? `The newest ${m.rows.length} of ${m.total} changes` : `${m.total} change${m.total === 1 ? '' : 's'}`;
+    const first = { '': 'The newest', oldest: 'The oldest' }[F.matrix.sort] || 'The first';
+    count.textContent = m.total > m.rows.length ? `${first} ${m.rows.length} of ${m.total} changes` : `${m.total} change${m.total === 1 ? '' : 's'}`;
     // Names once in the header, short ("36" for origin/release/release-36), under a word for their remote when there
     // is more than one, then the environments.
     const group = (i) => (env(i) ? 'environments' : remoteOf(m.branches[i]));

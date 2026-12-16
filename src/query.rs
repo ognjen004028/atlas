@@ -73,6 +73,60 @@ pub struct Filter {
     pub variant: Option<bool>,
     pub wi_type: Option<String>,
     pub wi_state: Option<String>,
+    /// The order of the results. It is not a condition, so it does not make a filter non-empty.
+    pub sort: Sort,
+}
+
+/// How results are ordered. `Best` ranks search by match; the matrix, which has no ranking, lists newest first.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    #[default]
+    Best,
+    Newest,
+    Oldest,
+    /// Title A to Z, any case.
+    Title,
+    /// Most tracked branches lacking the change first.
+    Missing,
+}
+
+impl Sort {
+    pub fn parse(word: Option<&str>) -> Result<Sort> {
+        Ok(match word.map(str::trim).unwrap_or("") {
+            "" | "best" => Sort::Best,
+            "newest" => Sort::Newest,
+            "oldest" => Sort::Oldest,
+            "title" => Sort::Title,
+            "missing" => Sort::Missing,
+            w => bail!("bad sort {w:?}: use best, newest, oldest, title or missing"),
+        })
+    }
+}
+
+/// Puts `ids` in `sort` order (ties newest first). `Best` leaves them as they are.
+fn sort_ids(conn: &Connection, ids: &mut [i64], sort: Sort, pres: &HashMap<i64, Vec<Presence>>) -> Result<()> {
+    if sort == Sort::Best {
+        return Ok(());
+    }
+    let mut st = conn.prepare("SELECT last_time, lower(title) FROM changes WHERE id = ?1")?;
+    let mut info: HashMap<i64, (i64, String)> = HashMap::new();
+    for &id in ids.iter() {
+        info.insert(id, st.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?);
+    }
+    let gaps =
+        |id: &i64| pres.get(id).map_or(0, |v| v.iter().filter(|x| x.kind == "branch" && x.status.is_gap()).count());
+    ids.sort_by(|a, b| {
+        let (ta, na) = &info[a];
+        let (tb, nb) = &info[b];
+        let newest = tb.cmp(ta);
+        match sort {
+            Sort::Oldest => ta.cmp(tb),
+            Sort::Title => na.cmp(nb).then(newest),
+            Sort::Missing => gaps(b).cmp(&gaps(a)).then(newest),
+            Sort::Best | Sort::Newest => newest,
+        }
+    });
+    Ok(())
 }
 
 /// The status words a condition may use: `on` is on the branch either way, `gap` missing all or part of it.
@@ -544,8 +598,10 @@ pub fn search_filtered(
         Some(r) => Some(repo_id(conn, r)?),
         None => None,
     };
-    // Status conditions are checked after the query, so it fetches more to choose from.
-    let fetch = if f.has.is_empty() { limit } else { 5000 };
+    // Status conditions are checked after the query, so it fetches more to choose from. So does any order but best
+    // match: it applies to every match, not just the best ones.
+    let ranked = f.sort == Sort::Best;
+    let fetch = if f.has.is_empty() && ranked { limit } else { 5000 };
     // Exact hits first: a work item, PR or commit.
     let mut ids: Vec<i64> = f.keep(conn, exact(conn, q, repo)?)?;
     // One query per tier (none with no text but a filter), each adding what earlier ones did not find.
@@ -554,8 +610,11 @@ pub fn search_filtered(
         _ if q.is_empty() && !f.is_empty() => vec![None],
         _ => vec![],
     };
+    let exact_hits = ids.len();
     for m in tiers {
-        if ids.len() >= fetch {
+        // Ordered by anything but match, the results are the strongest tier that finds something: "oldest" means the
+        // oldest change with every word, not the oldest with any of them.
+        if ids.len() >= fetch || (!ranked && ids.len() > exact_hits) {
             break;
         }
         let mut args: Vec<SqlValue> = Vec::new();
@@ -586,9 +645,12 @@ pub fn search_filtered(
             }
         }
     }
-    if !f.has.is_empty() {
+    if !f.has.is_empty() || f.sort == Sort::Missing {
         let pres = presence(conn, cfg, &ids)?;
         ids.retain(|id| f.passes(pres.get(id)));
+        sort_ids(conn, &mut ids, f.sort, &pres)?;
+    } else {
+        sort_ids(conn, &mut ids, f.sort, &HashMap::new())?;
     }
     ids.truncate(limit);
     Ok(json!(card(conn, cfg, &ids)?))
@@ -695,22 +757,26 @@ pub fn matrix(
     .to_string();
     args.push(rid.into());
     sql.push_str(&f.sql(&mut args));
-    sql.push_str(" ORDER BY ch.last_time DESC LIMIT 5000");
+    sql.push_str(if f.sort == Sort::Oldest {
+        " ORDER BY ch.last_time LIMIT 5000"
+    } else {
+        " ORDER BY ch.last_time DESC LIMIT 5000"
+    });
     let ids: Vec<i64> =
         conn.prepare(&sql)?.query_map(params_from_iter(args), |r| r.get(0))?.collect::<Result<_, _>>()?;
     let pres = presence(conn, cfg, &ids)?;
-    let mut keep = Vec::new();
-    let mut total = 0;
-    for id in ids {
-        let p = pres.get(&id);
-        let any_gap = p.is_some_and(|v| v.iter().any(|x| x.kind == "branch" && x.status.is_gap()));
-        if (!missing_only || any_gap) && f.passes(p) {
-            total += 1;
-            if keep.len() < limit {
-                keep.push(id);
-            }
-        }
-    }
+    let mut keep: Vec<i64> = ids
+        .into_iter()
+        .filter(|id| {
+            let p = pres.get(id);
+            let any_gap = p.is_some_and(|v| v.iter().any(|x| x.kind == "branch" && x.status.is_gap()));
+            (!missing_only || any_gap) && f.passes(p)
+        })
+        .collect();
+    let total = keep.len();
+    // Newest first is how the rows come; any other order is applied to all of them before the limit.
+    sort_ids(conn, &mut keep, f.sort, &pres)?;
+    keep.truncate(limit);
     let mut rows = Vec::new();
     let mut st = conn.prepare("SELECT key, title, last_time, variant FROM changes WHERE id = ?1")?;
     for id in keep {

@@ -106,6 +106,8 @@ button.swap { padding: 5px 9px; color: var(--dim); }
 .fcount:not(:empty) { margin-left: 6px; color: var(--ok); }
 .fsummary { color: var(--dim); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .fclear { margin-left: auto; background: none; color: var(--dim); }
+.fclear[hidden] + .fsort { margin-left: auto; }
+.fsort { flex: none; }
 .fpanel { margin-top: 8px; border-radius: var(--r-box); padding: 10px 14px; background: var(--panel); }
 .frow { display: flex; align-items: flex-start; gap: 8px; padding: 5px 0; flex-wrap: wrap; }
 .frow > label { flex: 0 0 100px; color: var(--dim); font-size: 12px; padding-top: 6px; }
