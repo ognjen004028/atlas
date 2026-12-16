@@ -251,6 +251,65 @@ fn search_finds_by_title_words_and_ids() {
 }
 
 #[test]
+fn search_and_matrix_sort() {
+    let f = fixture("sort");
+    let r = &f.repo;
+    // Oldest first: a change with only one of the words, then three with both.
+    commit(r, "r0.txt", "r0\n", "chore: tidy the quarterly report layout");
+    for (i, title) in
+        ["fix: Zebra quarterly report totals", "feat: alpha quarterly report export", "fix: mid quarterly report dates"]
+            .iter()
+            .enumerate()
+    {
+        after_a_second();
+        commit(r, &format!("q{i}.txt"), title, title);
+    }
+    let mut conn = db::open(&f.cfg.db).unwrap();
+    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let titles = |v: &serde_json::Value, field: &str| -> Vec<String> {
+        v.as_array().unwrap().iter().map(|h| h[field].as_str().unwrap().to_string()).collect()
+    };
+    let sorted = |sort| query::Filter { sort, ..Default::default() };
+    // Any order but best match takes the strongest tier: changes with every word. "quarterly report" has both words in
+    // the three newer ones and only one in the oldest, so the oldest is left out when sorting.
+    let q = |sort| {
+        titles(&query::search_filtered(&conn, &f.cfg, "quarterly totals", None, 10, &sorted(sort)).unwrap(), "title")
+    };
+    assert_eq!(q(query::Sort::Oldest), ["fix: Zebra quarterly report totals"]);
+    let all = |sort| {
+        titles(&query::search_filtered(&conn, &f.cfg, "quarterly report", None, 10, &sorted(sort)).unwrap(), "title")
+    };
+    assert_eq!(
+        all(query::Sort::Newest),
+        [
+            "fix: mid quarterly report dates",
+            "feat: alpha quarterly report export",
+            "fix: Zebra quarterly report totals",
+            "chore: tidy the quarterly report layout"
+        ]
+    );
+    assert_eq!(all(query::Sort::Oldest)[0], "chore: tidy the quarterly report layout");
+    assert_eq!(
+        all(query::Sort::Title),
+        [
+            "chore: tidy the quarterly report layout",
+            "feat: alpha quarterly report export",
+            "fix: mid quarterly report dates",
+            "fix: Zebra quarterly report totals"
+        ]
+    );
+    // The matrix sorts every row before its limit: the oldest of all, not of the newest page.
+    let every = query::matrix(&conn, &f.cfg, "demo", false, None, 500, &sorted(query::Sort::Best)).unwrap();
+    let first = every["rows"].as_array().unwrap().iter().map(|r| r["last_time"].as_i64().unwrap()).min().unwrap();
+    let m = query::matrix(&conn, &f.cfg, "demo", false, None, 1, &sorted(query::Sort::Oldest)).unwrap();
+    assert_eq!(m["rows"][0]["last_time"].as_i64().unwrap(), first, "{m:#}");
+    assert_eq!(m["total"], every["total"]);
+    let m = query::matrix(&conn, &f.cfg, "demo", false, Some("quarterly"), 10, &sorted(query::Sort::Title)).unwrap();
+    assert_eq!(titles(&m["rows"], "title")[0], "chore: tidy the quarterly report layout", "{m:#}");
+    assert!(query::Sort::parse(Some("sideways")).is_err());
+}
+
+#[test]
 fn search_ranks_changes_with_every_word_first() {
     let f = fixture("ranking");
     let r = &f.repo;

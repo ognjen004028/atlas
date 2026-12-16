@@ -111,6 +111,11 @@ Indexing is incremental: only branches whose tip moved are re-read, and only com
 With filters, Search works without any text too, listing what passes, newest first. The tab, its text and its filters
 are kept in the URL, so a filtered view can be bookmarked or shared. *Clear filters* removes them all.
 
+Next to the filters, a sort choice orders the results: *best match* (Search's default), *newest first* (the Matrix's
+default), *oldest first*, *title A to Z* and *most missing* (most tracked branches lacking the change first). Any order
+but best match applies to every match before the result limit (on Search, every change with all the words), so
+*oldest first* finds the oldest match, not the oldest of the first page. It is kept in the URL too, and *Clear filters* leaves it alone.
+
 ## Settings
 
 The web UI's *Settings* tab edits `atlas.toml` in two ways that stay in step:

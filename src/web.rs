@@ -305,10 +305,12 @@ struct FilterQ {
     variant: Option<String>,
     wi_type: Option<String>,
     wi_state: Option<String>,
+    /// best, newest, oldest, title or missing
+    sort: Option<String>,
 }
 impl FilterQ {
     fn parse(&self) -> Result<query::Filter> {
-        query::Filter::parse(
+        let mut f = query::Filter::parse(
             self.has.as_deref(),
             self.since.as_deref(),
             self.before.as_deref(),
@@ -316,7 +318,9 @@ impl FilterQ {
             self.variant.as_deref(),
             self.wi_type.as_deref(),
             self.wi_state.as_deref(),
-        )
+        )?;
+        f.sort = query::Sort::parse(self.sort.as_deref())?;
+        Ok(f)
     }
 }
 
