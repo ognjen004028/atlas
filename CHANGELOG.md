@@ -2,6 +2,31 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- The header shows the running version, linked to its release notes. An available update shows next to it instead of
+  in a banner, with the notes and the *Update* button.
+- Search results list every tracked branch by name, grouped by remote and then environments: mint with a check where
+  the change is, grey where it is not. An italic sentence sums it up ("On 2 of 9 branches, not in PROD").
+- Words you search or filter for are marked on results and in the matrix: titles, summaries, ids, short shas and
+  branch names.
+- Keyboard shortcuts: `/` focuses the search, `↑` and `↓` move through results or matrix rows, `Enter` opens one and
+  `Esc` closes.
+
+### Changed
+- A quieter, pastel look in warm greys, without outlined chips, uppercase labels or rules between sections.
+- The matrix shows short branch names once in a sticky header, grouped by remote, with dots in the cells. Ids have
+  their own column. About four times as many branch columns fit on screen.
+- The job log is a console row under the header that is always there: the latest step with a spinner while a job
+  runs, and the full log when opened.
+- The detail drawer starts with where the change is, with a *Port to …* button on each branch that lacks it.
+- Shorter help texts on Compare and in Settings.
+
+### Fixed
+- A search word's stem drops one common ending (`handled` finds `handle`, `notified` finds `notify`). Before, the
+  last three letters were cut, so `legacy` also found `legal`.
+
 ## [0.4.0] - 2026-12-15
 
 ### Changed
