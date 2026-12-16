@@ -2,6 +2,15 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- Search and the matrix can be sorted: best match (Search's default), newest first (the matrix's default), oldest
+  first, title A to Z, or most missing (most tracked branches lacking the change first). The order applies to every
+  match before the result limit, so oldest first finds the oldest match, not the oldest of the first page. On Search,
+  any order but best match lists the changes that have every word. The choice is kept in the URL with the filters,
+  and the web API takes it as `sort`.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
