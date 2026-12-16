@@ -29,7 +29,7 @@ Some lines are replayed into each other rather than merged, for example a releas
 
 ## Environments
 
-An environment is a name and the ref deployed there: a branch, a tag or a sha. It is indexed like a branch, so it gets a chip on every change, a column in the matrix, and can be either side of Compare ("what is on the release branch that PROD does not have yet").
+An environment is a name and the ref deployed there: a branch, a tag or a sha. It is indexed like a branch, so it gets a name on every search result, a column in the matrix, and can be either side of Compare ("what is on the release branch that PROD does not have yet").
 
 ## Work item titles
 
@@ -76,8 +76,8 @@ atlas update
 
 downloads the latest release for your platform, checks it against its `.sha256` and puts it in place of the binary you
 ran, wherever that is. It works while `atlas serve` or an agent's `atlas mcp` is running: they keep the old version
-until they restart. While `atlas serve` runs it looks for a newer release once a day and offers it in a banner with
-the release notes and an *Update* button. `check_updates = false` in `atlas.toml` turns that check off; `atlas update`
+until they restart. While `atlas serve` runs it looks for a newer release once a day and offers it next to the version in
+the header, with the release notes and an *Update* button. `check_updates = false` in `atlas.toml` turns that check off; `atlas update`
 works either way.
 
 ## Use

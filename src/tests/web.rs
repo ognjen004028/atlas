@@ -66,6 +66,11 @@ async fn serves_the_embedded_ui() {
     assert_eq!(page.status, StatusCode::OK);
     assert_eq!(page.content_type, "text/html; charset=utf-8");
     assert!(page.text().contains("<title>Atlas</title>"));
+    assert!(
+        page.text().contains(&format!(">{}</a>", env!("CARGO_PKG_VERSION"))),
+        "the header shows the running version"
+    );
+    assert!(!page.text().contains("{{version}}"));
 
     let js = get(&app, "/assets/app.js").await;
     assert_eq!(js.status, StatusCode::OK);

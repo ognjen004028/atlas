@@ -476,10 +476,27 @@ fn fts_terms(q: &str) -> Vec<String> {
     q.split(|c: char| !c.is_alphanumeric()).filter(|t| t.chars().count() >= 2).map(str::to_lowercase).collect()
 }
 
-/// A word without its last three letters when it has six or more, so `notified` also finds `notify`.
+/// Endings that make another form of the same word, longest first.
+const SUFFIXES: [&str; 17] = [
+    "ications", "ication", "ations", "ation", "ings", "ing", "ions", "ion", "ies", "ied", "ers", "er", "ed", "es",
+    "ly", "s", "y",
+];
+
+/// A word's stem: one common ending off, then a final `e`, keeping at least four letters. `notified`, `notify` and
+/// `notification` share `notif`, and `handled` and `handle` share `handl`, but `legacy` (`legac`) is not `legal`.
+/// The web UI marks matched words by the same rule (`base` in web/app.js).
 fn stem(t: &str) -> String {
-    let n = t.chars().count();
-    if n >= 6 { t.chars().take((n - 3).max(4)).collect() } else { t.to_string() }
+    let mut w = t;
+    for x in SUFFIXES {
+        if let Some(rest) = w.strip_suffix(x).filter(|r| r.chars().count() >= 4) {
+            w = rest;
+            break;
+        }
+    }
+    match w.strip_suffix('e') {
+        Some(rest) if w.chars().count() > 4 => rest.to_string(),
+        _ => w.to_string(),
+    }
 }
 
 /// FTS5 query: every word as a prefix term, joined by `op`.

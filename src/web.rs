@@ -203,7 +203,7 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(|| async { asset("index.html") }))
+        .route("/", get(|| async { index_page() }))
         .route("/assets/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
         .route("/api/repos", get(repos))
         .route("/api/search", get(search))
@@ -265,6 +265,13 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("xdg-open").arg(url).spawn().map(|_| ())
     }
+}
+
+/// The page, with the running version filled in so the header shows it before any request.
+fn index_page() -> Response {
+    let Some(f) = Assets::get("index.html") else { return StatusCode::NOT_FOUND.into_response() };
+    let html = String::from_utf8_lossy(&f.data).replace("{{version}}", update::CURRENT);
+    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
 }
 
 fn asset(path: &str) -> Response {

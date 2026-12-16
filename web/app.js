@@ -1,8 +1,8 @@
 const $ = (s) => document.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const MARK = { direct: '✓', cp: '✓cp', partial: '◐', missing: '✗', na: '–' };
 const WORD = { direct: 'on it', cp: 'copied', partial: 'partly', missing: 'missing', na: 'not expected (variant only)' };
-const date = (t) => (t ? new Date(t * 1000).toISOString().slice(0, 10) : '');
+const date = (t) => (t ? new Date(t * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 let repos = [];
 
 // Every request carries X-Atlas: the server refuses changes without it, which keeps other web pages out.
@@ -19,46 +19,148 @@ async function api(path, opts = {}) {
   return j;
 }
 
+// The search's words, marked where they show on a result. A word counts when it starts with a search word
+// (`jwt` in JwtSigner) or is another form of it (handle, handles, handled, handling), never just when it shares
+// the first letters (`legacy` does not mark `legal`). Two-letter words count only whole, and a long sha also marks
+// the 8 characters a card shows.
+let HL = [];
+const SUFFIXES = ['ications', 'ication', 'ations', 'ation', 'ings', 'ing', 'ions', 'ion', 'ies', 'ied', 'ers', 'er', 'ed', 'es', 'ly', 's', 'y'];
+function base(w) {
+  for (const x of SUFFIXES)
+    if (w.endsWith(x) && w.length - x.length >= 4) {
+      w = w.slice(0, -x.length);
+      break;
+    }
+  return w.length > 4 && w.endsWith('e') ? w.slice(0, -1) : w;
+}
+function setHighlight(q) {
+  HL = [...new Set(q.split(/[^\p{L}\p{N}]+/u).filter((t) => [...t].length >= 2).map((t) => t.toLowerCase()))].map((t) => ({
+    t,
+    base: base(t),
+    sha: /^[0-9a-f]{9,40}$/.test(t),
+  }));
+}
+const isHit = (word) => {
+  const w = word.toLowerCase();
+  return HL.some(({ t, base: b, sha }) =>
+    t.length < 3 ? w === t : w.startsWith(t) || (w.length >= 4 && base(w) === b) || (sha && w.length >= 7 && t.startsWith(w)),
+  );
+};
+function hl(text) {
+  const s = String(text ?? '');
+  if (!HL.length) return esc(s);
+  let out = '';
+  let i = 0;
+  for (const m of s.matchAll(/[\p{L}\p{N}]+/gu)) {
+    if (!isHit(m[0])) continue;
+    out += esc(s.slice(i, m.index)) + `<mark>${esc(m[0])}</mark>`;
+    i = m.index + m[0].length;
+  }
+  return out + esc(s.slice(i));
+}
+
+// A short label that may be cut with an ellipsis is marked whole, so the mark still shows when the match is cut off.
+const hlWhole = (text) => (hl(text) === esc(text) ? esc(text) : `<mark>${esc(text)}</mark>`);
+
 function shortBranch(b) {
   return b.replace(/^[^/]+\/(release\/)?/, '');
 }
 
-function chip(p) {
-  const env = p.kind === 'env';
-  const name = env ? p.branch : shortBranch(p.branch);
-  return `<span class="chip ${p.status}${env ? ' env' : ''}" title="${esc(p.branch)}${env ? ' (environment)' : ''}: ${WORD[p.status]}">${MARK[p.status]} ${esc(name)}</span>`;
+// A change's key as people say it: a short sha, "PR 4021" or "#15514".
+function keyLabel(key) {
+  const [kind, rest] = [key.slice(0, key.indexOf(':')), key.slice(key.indexOf(':') + 1)];
+  if (kind === 'c') return rest.slice(0, 8);
+  if (kind === 'pr') return 'PR ' + rest;
+  if (kind === 'wi') return '#' + rest;
+  return key;
 }
+
 const branchesOf = (presence) => presence.filter((p) => p.kind !== 'env');
 const envsOf = (presence) => presence.filter((p) => p.kind === 'env');
-const chipRow = (list, label) =>
-  !list.length
-    ? ''
-    : label
-      ? `<div class="chips labelled"><span class="chips-label">${label}</span><div class="chips-list">${list.map(chip).join('')}</div></div>`
-      : `<div class="chips">${list.map(chip).join('')}</div>`;
+const isOn = (p) => p.status === 'direct' || p.status === 'cp';
+const remoteOf = (b) => b.slice(0, b.indexOf('/'));
 
-// Cards: branches on one row and environments on their own labelled row, so deployments are easy to spot.
-function chips(presence) {
+// Branches in tracked order, cut into runs by remote, then environments: [[label, [presence…]], …].
+// A label is shown only when there is more than one remote, so a one-remote repo reads as a plain list.
+function groupsOf(presence) {
+  const out = [];
+  for (const p of branchesOf(presence)) {
+    const r = remoteOf(p.branch);
+    if (!out.length || out[out.length - 1][0] !== r) out.push([r, []]);
+    out[out.length - 1][1].push(p);
+  }
+  if (out.length === 1) out[0][0] = '';
   const envs = envsOf(presence);
-  return chipRow(branchesOf(presence), envs.length ? 'branches' : '') + chipRow(envs, 'environments');
+  if (envs.length) out.push(['environments', envs]);
+  return out;
+}
+
+function placeName(p) {
+  return p.kind === 'env' ? p.branch : shortBranch(p.branch);
+}
+function placeNote(p) {
+  return p.status === 'cp' ? 'copied' : p.status === 'partial' ? 'partly' : '';
+}
+
+// Every tracked branch by name: mint with a check where the change is, plain grey where it is not.
+function nameLine(presence) {
+  const item = (p) => {
+    const note = placeNote(p);
+    const cls = isOn(p) || p.status === 'partial' ? 'on' : p.status === 'na' ? 'na' : 'off';
+    return `<span class="${cls}" title="${esc(p.branch)}: ${WORD[p.status]}">${cls === 'on' ? '✓ ' : ''}${hl(placeName(p))}${note ? `<span class="note">${note}</span>` : ''}</span>`;
+  };
+  const groups = groupsOf(presence);
+  const labelled = groups.some(([label]) => label);
+  const html = groups
+    .map(([label, list]) => `<div class="gline">${labelled ? `<span class="grp">${hl(label)}</span>` : ''}<div class="gnames">${list.map(item).join('')}</div></div>`)
+    .join('');
+  return html ? `<div class="names">${html}</div>` : '';
+}
+
+// The same answer in one sentence: "On 2 of 9 branches, not in PROD".
+function sayWhere(presence) {
+  const br = branchesOf(presence).filter((p) => p.status !== 'na');
+  const on = br.filter(isOn).length;
+  const part = br.filter((p) => p.status === 'partial').length;
+  let s = '';
+  if (br.length) {
+    if (on === br.length) s = br.length === 1 ? 'On its branch' : `On all ${br.length} branches`;
+    else if (on) s = `On ${on} of ${plural(br.length, 'branch', 'branches')}`;
+    else if (part) s = `Partly on ${part} of ${plural(br.length, 'branch', 'branches')}`;
+    else s = 'Not on a tracked branch yet';
+    if (on && part) s += `, partly on ${part}`;
+  }
+  const envs = envsOf(presence).filter((p) => p.status !== 'na');
+  if (envs.length) {
+    let e;
+    if (envs.length > 3) e = `in ${envs.filter(isOn).length} of ${envs.length} environments`;
+    else {
+      const yes = envs.filter(isOn).map((p) => p.branch);
+      const no = envs.filter((p) => !isOn(p)).map((p) => p.branch);
+      e = [yes.length && `in ${yes.join(', ')}`, no.length && `not in ${no.join(', ')}`].filter(Boolean).join(', ');
+    }
+    s = s ? `${s}, ${e}` : e[0].toUpperCase() + e.slice(1);
+  }
+  return s;
 }
 
 const badge = (c) => (c.variant ? ` <span class="badge" title="Not expected on the second line of a twin pair">${esc(c.variant_label || 'variant only')}</span>` : '');
 
 function wiLine(w) {
   if (!w.title) return '';
-  const info = [w.type, w.state].filter(Boolean).join(' · ');
-  return `<div class="wi">#${esc(w.id)} ${esc(w.title)}${info ? ` <span>${esc(info)}</span>` : ''}</div>`;
+  const info = [w.type, w.state].filter(Boolean).join(', ');
+  return `<div class="wi">${hl('#' + w.id)} ${hl(w.title)}${info ? ` <span>${esc(info)}</span>` : ''}</div>`;
 }
 
 function card(c) {
-  const ids = [...c.work_items.map((w) => '#' + w.id), ...c.prs.map((p) => 'PR ' + p.id)].join(' · ');
+  const ids = [...c.work_items.map((w) => '#' + w.id), ...c.prs.map((p) => 'PR ' + p.id)];
+  const meta = [esc(c.repo), ...(ids.length ? ids : [keyLabel(c.key)]).map((x) => `<span class="mono">${hl(x)}</span>`), date(c.last_time), plural(c.file_count, 'file', 'files')];
   return `<div class="card" data-id="${c.id}">
-    <h3>${esc(c.title)}${badge(c)}</h3>
-    <div class="meta">${esc(c.repo)} · ${esc(ids || c.key)} · ${date(c.last_time)} · ${c.file_count} files</div>
+    <div class="card-head"><h3>${hl(c.title)}${badge(c)}</h3><span class="say">${esc(sayWhere(c.presence))}</span></div>
+    <div class="meta">${meta.map((m) => `<span>${m}</span>`).join('')}</div>
     ${c.work_items.map(wiLine).join('')}
-    ${c.summary ? `<p class="summary">${esc(c.summary)}</p>` : ''}
-    ${chips(c.presence)}
+    ${c.summary ? `<p class="summary">${hl(c.summary)}</p>` : ''}
+    ${nameLine(c.presence)}
   </div>`;
 }
 
@@ -139,7 +241,7 @@ function renderHead(tab) {
   const box = $(`#filters-${tab}`);
   const n = activeCount(F[tab]);
   box.querySelector('.fcount').textContent = n ? String(n) : '';
-  box.querySelector('.fsummary').textContent = summary(tab).join(' · ');
+  box.querySelector('.fsummary').textContent = summary(tab).join(', ');
   box.querySelector('.fclear').hidden = !n;
 }
 
@@ -307,6 +409,7 @@ async function runSearch() {
     p.set('repo', $('#repo').value);
     p.set('limit', SEARCH_LIMIT);
     const res = await api(`/api/search?${p}`);
+    setHighlight(q);
     $('#results').innerHTML = res.length ? res.map(card).join('') : '<p class="empty">Nothing found.</p>';
     count.hidden = !res.length;
     count.textContent = res.length >= SEARCH_LIMIT ? `The first ${res.length} results: narrow the search or filters for the rest.` : `${res.length} result${res.length > 1 ? 's' : ''}`;
@@ -325,27 +428,34 @@ async function openChange(id) {
   const links = [
     ...c.work_items.map((w) => (w.url ? `<a href="${esc(w.url)}" target="_blank">#${esc(w.id)}</a>` : '#' + esc(w.id))),
     ...c.prs.map((p) => (p.url ? `<a href="${esc(p.url)}" target="_blank">PR ${esc(p.id)}</a>` : 'PR ' + esc(p.id))),
-  ].join(' · ');
+  ];
   portPlans = c.port || [];
-  const ports = portPlans
-    .map((p, i) => `<button class="port" data-port="${i}" title="${p.commits.length} commit(s) to cherry-pick">Port → ${esc(shortBranch(p.branch))}</button>`)
-    .join(' ');
+  // The answer first: where it is and where it is not, with the port for each branch that lacks it on that line.
+  const portFor = new Map(portPlans.map((p, i) => [p.branch, i]));
+  const place = (p) => {
+    const cls = isOn(p) || p.status === 'partial' ? 'on' : p.status === 'na' ? 'na' : 'off';
+    const note = p.status === 'missing' ? 'missing' : p.status === 'na' ? 'not expected' : placeNote(p);
+    const i = portFor.get(p.branch);
+    const port = i === undefined ? '' : `<button data-port="${i}" title="${plural(portPlans[i].commits.length, 'commit', 'commits')} to cherry-pick">Port to ${esc(placeName(p))}</button>`;
+    return `<div class="place"><span class="${cls}">${cls === 'on' ? '✓ ' : ''}${esc(p.kind === 'env' ? p.branch : p.branch.replace(/^([^/]+\/)release\//, '$1'))}</span>${note ? `<span class="note">${note}</span>` : ''}${port}</div>`;
+  };
+  const meta = [esc(c.repo), ...(links.length ? links : [`<span class="mono">${esc(keyLabel(c.key))}</span>`])];
   $('#detail-body').innerHTML = `
     <h2>${esc(c.title)}${badge(c)}</h2>
-    <div class="meta" style="color:var(--dim);font:12px var(--mono)">${esc(c.repo)} · ${esc(c.key)} ${links ? '· ' + links : ''}</div>
+    <div class="meta">${meta.map((m) => `<span>${m}</span>`).join('')}</div>
+    <span class="say">${esc(sayWhere(c.presence))}</span>
+    <div class="places">${c.presence.map(place).join('')}</div>
+    <div id="port-plan"></div>
     ${c.work_items.map(wiLine).join('')}
     ${c.summary ? `<p>${esc(c.summary)}</p>` : ''}
-    ${c.keywords ? `<p style="color:var(--dim);font-size:12px">${esc(c.keywords)}</p>` : ''}
-    <h4>Branches</h4>${chipRow(branchesOf(c.presence)) || '<p class="hint">On no tracked branch.</p>'}
-    ${envsOf(c.presence).length ? `<h4>Environments</h4>${chipRow(envsOf(c.presence))}` : ''}
-    ${ports ? `<div class="ports">${ports}</div><div id="port-plan"></div>` : ''}
+    ${c.keywords ? `<p class="hint">${esc(c.keywords)}</p>` : ''}
     <h4>Commits</h4>
     ${c.commits
       .map(
         (x) => `<div class="commit">
-          <code>${x.url ? `<a href="${esc(x.url)}" target="_blank">${x.sha.slice(0, 10)}</a>` : x.sha.slice(0, 10)}</code>
+          <code>${x.url ? `<a href="${esc(x.url)}" target="_blank">${x.sha.slice(0, 8)}</a>` : x.sha.slice(0, 8)}</code>
           <span class="sub">${esc(x.subject)}${x.merge ? ' <span class="st">(merge)</span>' : ''}</span>
-          <span class="br">${date(x.time)} · ${esc(x.author)} · ${x.branches.map(shortBranch).map(esc).join(', ') || 'not on a tracked branch'}</span>
+          <span class="br"><span>${date(x.time)}</span><span>${esc(x.author)}</span><span>${x.branches.map(shortBranch).map(esc).join(', ') || 'not on a tracked branch'}</span></span>
         </div>`,
       )
       .join('')}
@@ -362,15 +472,16 @@ $('#detail-body').addEventListener('click', (e) => {
 function showPort(p) {
   const skipped = p.commits.filter((x) => x.skip).length;
   $('#port-plan').innerHTML = `
-    <p class="hint">${p.commits.length - skipped} commit(s) onto ${esc(p.branch)}, oldest first, on a new local branch. Nothing is pushed.${
-      skipped ? ` ${skipped} variant-only commit(s) are commented out.` : ''
+    <h4>Port to ${esc(p.branch)}</h4>
+    <p class="hint">${plural(p.commits.length - skipped, 'commit', 'commits')}, oldest first, on a new local branch. Nothing is pushed.${
+      skipped ? ` ${plural(skipped, 'variant-only commit is', 'variant-only commits are')} commented out.` : ''
     }</p>
     <pre class="script">${esc(p.script)}</pre>
-    <button id="btn-copy-port" data-script="${esc(p.script)}">Copy script</button>
-    ${p.url ? ` <a class="port" href="${esc(p.url)}" target="_blank">Open in porter</a>` : ''}`;
+    <div class="row port-actions"><button id="btn-copy-port" data-script="${esc(p.script)}">Copy script</button>
+    ${p.url ? `<a href="${esc(p.url)}" target="_blank">Open in porter</a>` : ''}</div>`;
+  $('#port-plan').scrollIntoView({ block: 'nearest' });
 }
 $('#close').addEventListener('click', () => ($('#detail').hidden = true));
-document.addEventListener('keydown', (e) => e.key === 'Escape' && ($('#detail').hidden = true));
 
 // --- matrix ---
 let matrixTimer;
@@ -394,28 +505,41 @@ async function loadMatrix() {
     p.set('missing', $('#missing').checked);
     p.set('q', $('#mq').value);
     const m = await api(`/api/matrix?${p}`);
+    setHighlight($('#mq').value.trim());
     const env = (i) => m.kinds && m.kinds[i] === 'env';
     // Hidden columns are left out here; the server still checks conditions on them.
     const shown = m.branches.map((b, i) => i).filter((i) => !F.matrix.hide.includes(m.branches[i]));
     const count = $('#matrix-count');
     count.hidden = false;
     count.textContent = m.total > m.rows.length ? `The newest ${m.rows.length} of ${m.total} changes` : `${m.total} change${m.total === 1 ? '' : 's'}`;
-    // Environments come after the branches; when any are shown, a header row groups the two and a rule splits them.
-    const nEnv = shown.filter(env).length;
-    const nBr = shown.length - nEnv;
-    const firstEnv = shown.find(env);
-    const first = (i) => (i === firstEnv ? ' first' : '');
-    const groups = nEnv
-      ? `<tr class="groups"><th colspan="2"></th>${nBr ? `<th colspan="${nBr}">branches</th>` : ''}<th colspan="${nEnv}" class="env first">environments</th></tr>`
-      : '';
-    $('#matrix').innerHTML = `<table><thead>${groups}<tr><th>change</th><th>title</th>${shown
-      .map((i) => [m.branches[i], i])
-      .map(([b, i]) => `<th title="${esc(b)}${env(i) ? ' (environment)' : ''}" class="${env(i) ? 'env' : ''}${first(i)}">${esc(env(i) ? b : shortBranch(b))}</th>`)
+    // Names once in the header, short ("36" for origin/release/release-36), under a word for their remote when there
+    // is more than one, then the environments.
+    const group = (i) => (env(i) ? 'environments' : remoteOf(m.branches[i]));
+    const runs = [];
+    for (const i of shown) {
+      if (!runs.length || runs[runs.length - 1][0] !== group(i)) runs.push([group(i), []]);
+      runs[runs.length - 1][1].push(i);
+    }
+    const label = {};
+    for (const [, cols] of runs) {
+      const short = (i) => (env(i) ? m.branches[i] : shortBranch(m.branches[i]).replace(/^release[-_]/i, '') || shortBranch(m.branches[i]));
+      const seen = {};
+      for (const i of cols) seen[short(i)] = (seen[short(i)] || 0) + 1;
+      for (const i of cols) label[i] = seen[short(i)] > 1 ? shortBranch(m.branches[i]) : short(i);
+    }
+    // Every other group of columns is shaded, so where one remote ends and the next begins shows without a rule.
+    const shade = new Set(runs.filter((_, n) => n % 2).flatMap((r) => r[1]));
+    const fc = (i) => (shade.has(i) ? ' alt' : '');
+    // "Change" spans both header rows when the group row is there, so no empty cell sits above it.
+    const two = runs.length > 1;
+    const changeHead = `<th colspan="2" class="change"${two ? ' rowspan="2"' : ''}>Change</th>`;
+    const groupRow = two ? `<tr class="groups">${changeHead}${runs.map(([g, cols]) => `<th colspan="${cols.length}" class="${fc(cols[0]).trim()}">${hl(g)}</th>`).join('')}</tr>` : '';
+    $('#matrix').innerHTML = `<table><thead>${groupRow}<tr${two ? ' class="under"' : ''}>${two ? '' : changeHead}${shown
+      .map((i) => `<th class="b${fc(i)}" title="${esc(m.branches[i])}${env(i) ? ' (environment)' : ''}">${hlWhole(label[i])}</th>`)
       .join('')}</tr></thead><tbody>${m.rows
       .map(
-        (r) => `<tr data-id="${r.id}"><td class="key">${esc(r.key)}</td><td class="title" title="${esc(r.title)}">${esc(r.title)}</td>${shown
-          .map((i) => [r.cells[i], i])
-          .map(([s, i]) => `<td class="cell ${s}${env(i) ? ' env' : ''}${first(i)}" title="${WORD[s]}">${MARK[s]}</td>`)
+        (r) => `<tr data-id="${r.id}"><td class="id">${hl(keyLabel(r.key))}</td><td class="title" title="${esc(r.title)}">${hl(r.title)}</td>${shown
+          .map((i) => `<td class="cell${fc(i)}" title="${esc(m.branches[i])}: ${WORD[r.cells[i]]}"><i class="dot ${r.cells[i]}" role="img" aria-label="${esc(m.branches[i])}: ${WORD[r.cells[i]]}"></i></td>`)
           .join('')}</tr>`,
       )
       .join('')}</tbody></table>`;
@@ -447,15 +571,15 @@ async function runCompare() {
     lastPicks = r.missing.map((m) => m.cherry_pick);
     $('#btn-copy').hidden = !lastPicks.length;
     const row = (m) => `<div class="commit">
-            <code>${m.sha.slice(0, 10)}</code>
+            <code>${m.sha.slice(0, 8)}</code>
             <span class="sub">${esc(m.subject)}${m.merge ? ' <span class="st">(merge)</span>' : ''}</span>
-            <span class="br">${date(m.time)}${m.change ? ` · <a href="#" data-id="${m.change.id}">${esc(m.change.key)}</a>` : ''} · <span class="pick">${esc(m.cherry_pick)}</span></span>
+            <span class="br"><span>${date(m.time)}</span>${m.change ? `<a href="#" data-id="${m.change.id}">${esc(keyLabel(m.change.key))}</a>` : ''}<span class="pick">${esc(m.cherry_pick)}</span></span>
           </div>`;
     const v = r.variant_only || [];
     $('#compare').innerHTML =
-      `<p class="hint">${r.missing.length} missing · ${r.already_there} already there under another SHA${
-        v.length ? ` · ${v.length} ${esc(r.variant_label)}, not to be ported` : ''
-      }</p>` +
+      `<p class="hint">${r.missing.length} missing, ${r.already_there} already there under another sha${
+        v.length ? `, ${v.length} ${esc(r.variant_label)} not to be ported` : ''
+      }.</p>` +
       r.missing.map(row).join('') +
       (v.length ? `<details class="variant"><summary>${v.length} ${esc(r.variant_label)} (left out of the cherry-picks)</summary>${v.map(row).join('')}</details>` : '');
   } catch (e) {
@@ -502,37 +626,45 @@ $('#repo').addEventListener('change', () => {
   if (!$('#tab-matrix').hidden) loadMatrix();
 });
 
-// The job bar: the latest step with a spinner while a job runs, then done or failed. It opens to the step log, which
-// the server keeps for this job and the ones before it. Hiding it lasts until the next job starts.
-let lastJob = null;
+// The console row under the header, always there: the latest step with a spinner while a job runs, then whether it
+// worked. It opens to the step log, which the server keeps for this job and the ones before it.
 const clock = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const secs = (n) => (n < 60 ? `${n}s` : `${Math.floor(n / 60)}m ${n % 60}s`);
 function renderJob(job) {
-  lastJob = job;
-  const box = $('#job');
-  const hidden = localStorage.getItem('atlas.job.hidden') === String(job.started);
-  box.hidden = !job.message || (!job.running && hidden);
-  box.className = job.running ? 'running' : job.ok ? 'ok' : 'err';
-  $('#job-msg').textContent = job.message;
-  const took = job.running ? Math.max(0, Math.round(Date.now() / 1000) - job.started) : job.ended - job.started;
-  $('#job-time').textContent = job.started ? (job.running ? secs(took) : `took ${secs(took)}`) : '';
-  $('#job-close').hidden = job.running;
+  const box = $('#console');
+  box.className = job.message ? (job.running ? 'running' : job.ok ? 'ok' : 'err') : '';
+  $('#job-msg').textContent = job.message || 'Ready';
+  const now = Math.round(Date.now() / 1000);
+  const took = job.running ? Math.max(0, now - job.started) : job.ended - job.started;
+  $('#job-time').textContent = job.started ? (job.running ? secs(took) : `${clock(job.ended)}, took ${secs(took)}`) : '';
   const log = $('#job-log');
   const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
-  log.innerHTML = (job.log || [])
-    .map((l) => `<li class="lvl-${esc(l.level)}"><time>${clock(l.time)}</time><span class="k">${esc(l.kind)}</span>${esc(l.message)}</li>`)
-    .join('');
+  log.innerHTML =
+    (job.log || []).map((l) => `<li class="lvl-${esc(l.level)}"><time>${clock(l.time)}</time><span class="k">${esc(l.kind)}</span><span class="m">${esc(l.message)}</span></li>`).join('') ||
+    '<li class="lvl-info"><span class="m">Nothing has run yet. Fetch and index, Import titles and Describe log their steps here.</span></li>';
   if (atEnd) log.scrollTop = log.scrollHeight;
 }
 $('#job-toggle').addEventListener('click', () => {
   const open = $('#job-log').hidden;
   $('#job-log').hidden = !open;
-  $('#job-toggle').setAttribute('aria-expanded', open);
+  $('#job-toggle').setAttribute('aria-expanded', String(open));
   if (open) $('#job-log').scrollTop = $('#job-log').scrollHeight;
 });
-$('#job-close').addEventListener('click', () => {
-  if (lastJob) localStorage.setItem('atlas.job.hidden', String(lastJob.started));
-  $('#job').hidden = true;
+
+// Panels that drop from the header (the update offer): closed by Esc or a click elsewhere.
+function closeDrop(d) {
+  d.hidden = true;
+  document.querySelector(`[aria-controls="${d.id}"]`)?.setAttribute('aria-expanded', 'false');
+}
+function toggleDrop(d) {
+  const open = d.hidden;
+  document.querySelectorAll('.drop').forEach(closeDrop);
+  d.hidden = !open;
+  document.querySelector(`[aria-controls="${d.id}"]`)?.setAttribute('aria-expanded', String(open));
+}
+document.addEventListener('click', (e) => {
+  for (const d of document.querySelectorAll('.drop:not([hidden])'))
+    if (!d.contains(e.target) && !e.target.closest(`[aria-controls="${d.id}"]`)) closeDrop(d);
 });
 
 let polling = false;
@@ -554,14 +686,15 @@ async function pollJob() {
     polling = false;
   }
 }
-// The update banner: a newer release the server's daily check found, and installing it from here.
+// A newer release the server's daily check found: a link next to the version, opening its notes and Update.
 function renderUpdate(s) {
   const u = s.update || {};
   const rel = u.available;
-  const box = $('#update');
-  box.hidden = !rel || (!u.installed && localStorage.getItem('atlas.update.hidden') === rel.version);
-  if (box.hidden) return;
-  box.className = u.error ? 'err' : u.installed ? 'ok' : '';
+  const link = $('#update-open');
+  link.hidden = !rel || (!u.installed && localStorage.getItem('atlas.update.hidden') === rel.version);
+  if (link.hidden) return closeDrop($('#update'));
+  link.textContent = u.installed ? `${u.installed} installed, restart to use it` : u.running ? `Installing ${rel.version}…` : u.error ? 'Update failed' : `${rel.version} available`;
+  $('#update').className = 'drop' + (u.error ? ' err' : '');
   $('#update-msg').textContent = u.installed
     ? `Atlas ${u.installed} is installed. Restart atlas serve (and agents' atlas mcp) to use it.`
     : u.running
@@ -569,12 +702,12 @@ function renderUpdate(s) {
       : u.error
         ? `Updating to ${rel.version} failed: ${u.error}`
         : `Atlas ${rel.version} is out. You have ${s.version}.`;
-  $('#update-notes pre').textContent = rel.notes || '';
-  $('#update-notes').hidden = !rel.notes || !!u.installed;
+  $('#update-notes').textContent = u.installed ? '' : rel.notes || '';
   $('#update-go').hidden = !!u.installed;
   $('#update-go').disabled = !!u.running;
   $('#update-go').textContent = u.error ? 'Try again' : 'Update';
 }
+$('#update-open').addEventListener('click', () => toggleDrop($('#update')));
 $('#update-go').addEventListener('click', async () => {
   $('#update-go').disabled = true;
   $('#update-msg').textContent = 'Downloading and checking the new release…';
@@ -584,7 +717,48 @@ $('#update-go').addEventListener('click', async () => {
 $('#update-hide').addEventListener('click', async () => {
   const s = await api('/api/status');
   if (s.update && s.update.available) localStorage.setItem('atlas.update.hidden', s.update.available.version);
-  $('#update').hidden = true;
+  closeDrop($('#update'));
+  $('#update-open').hidden = true;
+});
+
+// --- keyboard ---
+// "/" searches, the arrows walk the results or matrix rows, Enter opens one, Esc closes what is open.
+const typing = (t) => t.closest('input, textarea, select, [contenteditable]');
+function rowsOfTab() {
+  if (!$('#tab-search').hidden) return [...document.querySelectorAll('#results .card')];
+  if (!$('#tab-matrix').hidden) return [...document.querySelectorAll('#matrix tbody tr')];
+  return [];
+}
+function moveSel(step) {
+  const rows = rowsOfTab();
+  if (!rows.length) return;
+  const at = rows.findIndex((r) => r.classList.contains('sel'));
+  const next = rows[Math.max(0, Math.min(rows.length - 1, at < 0 ? 0 : at + step))];
+  rows.forEach((r) => r.classList.toggle('sel', r === next));
+  next.scrollIntoView({ block: 'nearest' });
+  document.activeElement?.blur();
+}
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    const open = document.querySelectorAll('.drop:not([hidden])');
+    if (open.length) return open.forEach(closeDrop);
+    if (!$('#detail').hidden) return ($('#detail').hidden = true);
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const inSearch = e.target === $('#q') || e.target === $('#mq');
+  if (typing(e.target) && !(inSearch && e.key === 'ArrowDown')) return;
+  if (e.key === '/') {
+    e.preventDefault();
+    (!$('#tab-matrix').hidden ? $('#mq') : (showTab('search'), $('#q'))).focus();
+  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!rowsOfTab().length) return;
+    e.preventDefault();
+    moveSel(e.key === 'ArrowDown' ? 1 : -1);
+  } else if (e.key === 'Enter') {
+    const sel = rowsOfTab().find((r) => r.classList.contains('sel'));
+    if (sel) openChange(sel.dataset.id);
+  }
 });
 // The daily check runs while the page is open: look again now and then.
 setInterval(pollJob, 10 * 60 * 1000);
@@ -765,7 +939,7 @@ function renderVisual() {
   $('#set-envs').innerHTML =
     r.environments
       .map((e, i) => `<div class="item"><code>${esc(e.name)}</code><span class="grow n">→ ${esc(e.ref)}</span>
-        <span class="${e.resolves ? 'direct' : 'missing'}" title="${e.resolves ? 'resolves to a commit' : 'does not resolve'}">${e.resolves ? '✓' : '✗'}</span>
+        <span class="${e.resolves ? 'ok' : 'bad'}" title="${e.resolves ? 'resolves to a commit' : 'does not resolve'}">${e.resolves ? '✓' : '✗'}</span>
         <button class="rm" data-op="remove_environment" data-index="${i}" title="Remove this environment">×</button></div>`)
       .join('') || '<p class="hint">No environments.</p>';
   $('#env-refs').innerHTML = tracked.map((b) => `<option value="${esc(b)}">`).join('');
@@ -855,7 +1029,7 @@ async function saveSettings() {
       message('ok', `Saved. Atlas moves to ${r.url}…`);
       return setTimeout(() => (location.href = `${r.url}/#settings`), 900);
     }
-    message('ok', r.indexing ? 'Saved and in force. Indexing the branches it tracks now…' : 'Saved and in force. A job is running: press Fetch & index when it is done.');
+    message('ok', r.indexing ? 'Saved and in force. Indexing the branches it tracks now…' : 'Saved and in force. A job is running: press Fetch and index when it is done.');
     pollJob();
   } catch (e) {
     message('err', `Not saved: ${e.message}`);
