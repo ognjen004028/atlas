@@ -269,6 +269,8 @@ fn search_ranks_changes_with_every_word_first() {
     commit(r, "infra9.txt", "pinned\n", "fix: 345001 pin docker runtime dependencies");
     commit(r, "rt.txt", "rt\n", "chore: docker runtime");
     commit(r, "mail.txt", "notify\n", "feat: notify participants by mail");
+    commit(r, "legal.txt", "legal\n", "fix: legal alignment field");
+    commit(r, "legacy.txt", "legacy\n", "fix: legacies of the old access flag");
 
     let mut conn = db::open(&f.cfg.db).unwrap();
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
@@ -278,6 +280,11 @@ fn search_ranks_changes_with_every_word_first() {
     // A word in another form finds its stem.
     let hits = query::search(&conn, &f.cfg, "notified", None, 5).unwrap();
     assert_eq!(hits[0]["title"], "feat: notify participants by mail", "{hits:#}");
+    // Other forms of the word, but not words that only share its first letters.
+    let hits = query::search(&conn, &f.cfg, "legacy", None, 5).unwrap();
+    let titles: Vec<&str> = hits.as_array().unwrap().iter().filter_map(|h| h["title"].as_str()).collect();
+    assert!(titles.contains(&"fix: legacies of the old access flag"), "{hits:#}");
+    assert!(!titles.contains(&"fix: legal alignment field"), "{hits:#}");
 }
 
 #[test]
