@@ -421,6 +421,7 @@ async function runSearch() {
     const res = await api(`/api/search?${p}`);
     setHighlight(q);
     $('#results').innerHTML = res.length ? res.map(card).join('') : '<p class="empty">Nothing found.</p>';
+    queueLight();
     count.hidden = !res.length;
     count.textContent = res.length >= SEARCH_LIMIT ? `The first ${res.length} results: narrow the search or filters for the rest.` : `${res.length} result${res.length > 1 ? 's' : ''}`;
   } catch (e) {
@@ -431,6 +432,26 @@ $('#results').addEventListener('click', (e) => {
   const c = e.target.closest('.card');
   if (c) openChange(c.dataset.id);
 });
+
+// The light under the pointer (style.css draws it): every card gets the pointer's place in its own box, once a frame at
+// most. Scrolling moves the cards under a still pointer, so that counts as a move too.
+const light = { x: -999, y: -999, frame: 0 };
+function moveLight() {
+  light.frame = 0;
+  const cards = [...document.querySelectorAll('#results .card')];
+  const boxes = cards.map((c) => c.getBoundingClientRect());
+  cards.forEach((c, i) => {
+    c.style.setProperty('--x', `${light.x - boxes[i].left}px`);
+    c.style.setProperty('--y', `${light.y - boxes[i].top}px`);
+  });
+}
+const queueLight = () => (light.frame ||= requestAnimationFrame(moveLight));
+$('#results').addEventListener('pointermove', (e) => {
+  light.x = e.clientX;
+  light.y = e.clientY;
+  queueLight();
+});
+window.addEventListener('scroll', queueLight, { passive: true });
 
 // --- detail ---
 async function openChange(id) {

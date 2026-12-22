@@ -123,6 +123,18 @@ button.swap { padding: 5px 9px; color: var(--dim); }
 .card { background: var(--panel); border-radius: var(--r-box); padding: 13px 16px; margin-top: 10px; cursor: pointer; }
 .card:hover { background: var(--panel-hi); }
 .card.sel { outline: 2px solid var(--ring); outline-offset: 0; }
+/* A light follows the pointer over the results: soft on the card under it, sharper on the edges of the cards around it.
+   app.js keeps --x and --y, the pointer's place in each card. */
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .card { position: relative; --x: -999px; --y: -999px; }
+  .card:hover { --off: #9c9389; background: radial-gradient(circle 360px at var(--x) var(--y), rgba(237, 232, 225, .05), transparent) var(--panel); }
+  .card::before { content: ""; position: absolute; inset: 0; padding: 1px; border-radius: inherit; pointer-events: none; opacity: 0; transition: opacity .2s ease-out;
+    background: radial-gradient(circle 240px at var(--x) var(--y), rgba(237, 232, 225, .5), transparent);
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
+  #results:hover .card::before { opacity: 1; }
+  #results .card:hover::before { background-color: rgba(237, 232, 225, .12); }
+  #results .card:active::before { opacity: 0; }
+}
 .card-head { display: flex; align-items: baseline; gap: 16px; }
 .card h3 { margin: 0; font-size: 15px; font-weight: 500; flex: 1; min-width: 0; }
 .say { color: var(--dim); font-size: 13px; font-style: italic; white-space: nowrap; }
