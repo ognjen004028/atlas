@@ -9,8 +9,8 @@ that atlas stays in one place with one owner.
 1. Bigger changes start with an issue. Describe what you want to change and wait for a go-ahead, so no work is wasted.
    Small fixes can go straight to a pull request.
 2. Fork the repository and work on a branch in your fork (section B of the license covers what a fork may be used for).
-3. Before you push, run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test` (README,
-   "Development").
+3. Before you push, run `cargo fmt --check`, `cargo clippy --all-targets --features app -- -D warnings` and
+   `cargo test` (README, "Development").
 4. Open the pull request against `main`, complete the checklist and confirm the Contributor Agreement. CI has to
    pass (`lint`, `test`, `deny`) and every review thread has to be resolved before it is merged. Merged branches are
    deleted.

@@ -108,9 +108,15 @@ $('#su-filter').addEventListener('input', renderRepos);
 $('#su-filter').addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !$('#su-paste').hidden) addPath();
 });
-$('#su-paste').addEventListener('click', addPath);
-async function addPath() {
-  const path = typedPath();
+$('#su-paste').addEventListener('click', () => addPath());
+$('#su-folder').addEventListener('click', async () => {
+  try {
+    addPath((await post('/api/app/folder')).path);
+  } catch (e) {
+    say(e.message, true);
+  }
+});
+async function addPath(path = typedPath()) {
   if (!path) return;
   $('#su-paste').disabled = true;
   try {
@@ -436,10 +442,7 @@ $('#su-open').addEventListener('click', async () => {
   await loadRepos();
   loadFacets();
   pollJob();
-  // An open-ended date counts as a filter, and filters alone list the newest changes.
-  const latest = await api('/api/search?q=&since=2000-01-01&sort=newest&limit=5');
-  if ($('#q').value) return;
-  $('#results').innerHTML = `<p class="hint lead">The latest changes. Search by what a change does, or by a work item, pull request or commit.</p>${latest.map(card).join('')}`;
+  runSearch();
 });
 
 $('#set-add').addEventListener('click', () => openSetup(true));

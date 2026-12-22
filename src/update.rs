@@ -1,5 +1,6 @@
-//! `atlas update`, and the updates `atlas serve` installs by itself: the latest GitHub release for this platform,
-//! checked against its .sha256 and put in place of the running binary. Then how a running process moves on to it. Uses curl and tar, which Windows 10+, macOS and Linux ship.
+//! `atlas update`, and the updates a running Atlas installs by itself: the latest GitHub release for this platform,
+//! checked against its .sha256 and put in place of the running binary, and of the other program that comes with it.
+//! Then how a running process moves on to it. Uses curl and tar, which Windows 10+, macOS and Linux ship.
 
 use crate::config;
 use anyhow::{Context, Result, anyhow, bail};
@@ -13,6 +14,9 @@ use std::time::SystemTime;
 const REPO: &str = "ognjen004028/atlas";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 pub const DAY: i64 = 24 * 3600;
+/// The two programs of a release: the command line with the MCP server, and the desktop app, which is Windows only.
+pub const CLI: &str = "atlas";
+pub const APP: &str = "atlas-app";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Release {
@@ -56,6 +60,16 @@ pub fn remember_exe() -> Result<&'static Path> {
         let _ = STARTED.set((exe, stamp));
     }
     Ok(&STARTED.get().expect("just set").0)
+}
+
+/// The file a program of a release has on this platform.
+pub fn file_name(program: &str) -> String {
+    format!("{program}{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Where the other program of this installation is, or would be: next to the running one.
+pub fn sibling(program: &str) -> Result<PathBuf> {
+    Ok(remember_exe()?.with_file_name(file_name(program)))
 }
 
 /// Whether another binary has taken the place of the one this process runs. Not while an update is swapping them.
@@ -200,14 +214,53 @@ pub fn check(max_age: i64) -> Result<Option<Release>> {
     Ok(is_newer(&release.version, CURRENT).then_some(release))
 }
 
-/// Downloads `rel` for this platform, checks it against its .sha256, checks that it runs, and puts it in place of the running binary,
-/// which it returns the path of. `progress` hears each step.
+/// Downloads `rel` for this platform, checks it against its .sha256, checks that it runs, and puts it in place of the
+/// running binary, which it returns the path of. The other program that comes with it goes next to that, whether it
+/// was there or not. `progress` hears each step.
 pub fn install(rel: &Release, mut progress: impl FnMut(&str)) -> Result<PathBuf> {
-    let asset = asset().ok_or_else(|| anyhow!("no prebuilt atlas for this platform: build it from source"))?;
     let exe = remember_exe()?.to_path_buf();
     // Replace the file itself where the binary is reached through a link.
     #[cfg(unix)]
     let exe = exe.canonicalize()?;
+    download(rel, &mut progress, |unpacked, progress| {
+        let new = programs(unpacked);
+        if !new.iter().any(|(name, _)| exe.file_name().is_some_and(|f| f == name.as_str())) {
+            bail!("the download has no {}", exe.display());
+        }
+        // All of them are checked before the first is replaced.
+        for (_, bin) in &new {
+            check_version(bin, &rel.version)?;
+        }
+        for (name, bin) in &new {
+            let to = exe.with_file_name(name);
+            progress(&format!("{} {}", if to.exists() { "replacing" } else { "adding" }, to.display()));
+            replace(&to, bin)?;
+        }
+        Ok(())
+    })?;
+    Ok(exe)
+}
+
+/// Puts the desktop app of this same version next to the running binary.
+pub fn add_app(mut progress: impl FnMut(&str)) -> Result<()> {
+    let to = sibling(APP)?;
+    let this =
+        Release { version: CURRENT.to_string(), tag: format!("v{CURRENT}"), notes: String::new(), url: String::new() };
+    download(&this, &mut progress, |unpacked, progress| {
+        let bin = find_binary(unpacked, &file_name(APP)).ok_or_else(|| anyhow!("atlas {CURRENT} has no app"))?;
+        check_version(&bin, CURRENT)?;
+        progress(&format!("adding {}", to.display()));
+        replace(&to, &bin)
+    })
+}
+
+/// Downloads and unpacks `rel` into a temporary folder, which `then` gets and which is gone afterwards.
+fn download<P: FnMut(&str)>(
+    rel: &Release,
+    progress: &mut P,
+    then: impl FnOnce(&Path, &mut P) -> Result<()>,
+) -> Result<()> {
+    let asset = asset().ok_or_else(|| anyhow!("no prebuilt atlas for this platform: build it from source"))?;
     let work = std::env::temp_dir().join(format!("atlas-update-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work)?;
@@ -223,13 +276,20 @@ pub fn install(rel: &Release, mut progress: impl FnMut(&str)) -> Result<PathBuf>
         let out = work.join("unpacked");
         std::fs::create_dir_all(&out)?;
         unpack(&archive, &out)?;
-        let bin = find_binary(&out).ok_or_else(|| anyhow!("{asset} has no atlas binary"))?;
-        check_version(&bin, &rel.version)?;
-        progress(&format!("replacing {}", exe.display()));
-        replace(&exe, &bin)
+        then(&out, progress)
     })();
     let _ = std::fs::remove_dir_all(&work);
-    result.map(|()| exe)
+    result
+}
+
+/// The programs in an unpacked release, by file name. The app comes first: if replacing one fails, `atlas` is still
+/// the old one, and `atlas update` tries both again.
+pub fn programs(unpacked: &Path) -> Vec<(String, PathBuf)> {
+    [APP, CLI]
+        .iter()
+        .map(|p| file_name(p))
+        .filter_map(|name| find_binary(unpacked, &name).map(|bin| (name, bin)))
+        .collect()
 }
 
 /// Fails unless `data` has the sha256 at the start of `sums` (a `<hex> *<file>` line).
@@ -263,13 +323,12 @@ fn unpack(archive: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The atlas binary in an unpacked release: at the top on Windows, in a folder on Linux and macOS.
-pub fn find_binary(dir: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "atlas.exe" } else { "atlas" };
+/// A program in an unpacked release: at the top on Windows, in a folder on Linux and macOS.
+pub fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let p = e.path();
         if p.is_dir() {
-            if let Some(found) = find_binary(&p) {
+            if let Some(found) = find_binary(&p, name) {
                 return Some(found);
             }
         } else if e.file_name() == name {
@@ -279,7 +338,7 @@ pub fn find_binary(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Puts `new` in place of `exe`. The old binary is renamed aside first, since Windows lets a running .exe be renamed
+/// Puts `new` in place of `exe`, or there for the first time. The old binary is renamed aside first, since Windows lets a running .exe be renamed
 /// but not overwritten; `clean_up` deletes it on a later start, once nothing runs it.
 pub fn replace(exe: &Path, new: &Path) -> Result<()> {
     let dir = exe.parent().ok_or_else(|| anyhow!("{} has no folder", exe.display()))?;
@@ -292,7 +351,9 @@ pub fn replace(exe: &Path, new: &Path) -> Result<()> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
     }
     let aside = dir.join(format!("{name}.{}.old", now()));
-    if let Err(e) = std::fs::rename(exe, &aside) {
+    if exe.exists()
+        && let Err(e) = std::fs::rename(exe, &aside)
+    {
         let _ = std::fs::remove_file(&staged);
         return Err(e).with_context(|| format!("moving {} aside", exe.display()));
     }
@@ -305,15 +366,16 @@ pub fn replace(exe: &Path, new: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the binaries earlier updates set aside next to `exe` (`atlas.exe.<time>.old`), where nothing still runs
-/// them. Called on every start; what is still in use stays for next time.
+/// Deletes the binaries earlier updates set aside next to `exe` (`atlas.exe.<time>.old`), its own and the other
+/// program's, where nothing still runs them. Called on every start; what is still in use stays for next time.
 pub fn clean_up(exe: &Path) {
     let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else { return };
-    let prefix = format!("{}.", name.to_string_lossy());
+    let programs = [name.to_string_lossy().into_owned(), file_name(CLI), file_name(APP)];
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for e in entries.flatten() {
         let file = e.file_name().to_string_lossy().into_owned();
-        let stamp = file.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".old"));
+        let rest = programs.iter().find_map(|p| file.strip_prefix(p.as_str())?.strip_prefix('.'));
+        let stamp = rest.and_then(|r| r.strip_suffix(".old"));
         if stamp.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
             let _ = std::fs::remove_file(e.path());
         }

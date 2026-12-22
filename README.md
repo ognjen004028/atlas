@@ -7,9 +7,9 @@
 - **What does branch B still lack from branch A?** A first-parent gap list, oldest first, with the `git cherry-pick` command for each commit (`-m 1` for merges).
 - **How do I bring this change over?** A *Port →* script per branch that lacks it: a new local branch and the cherry-picks, oldest first. Atlas never runs or pushes anything.
 
-It runs as a small local web UI and as an MCP server, so agents can ask the same questions before they implement or port something.
+It runs as a small local web UI, in its own window on Windows and in your browser elsewhere, and as an MCP server, so agents can ask the same questions before they implement or port something.
 
-One ~4 MB binary, ~15 MB of RAM, no runtime, no background service. Search takes milliseconds because it is plain SQLite FTS5. The "meaning" is written once at index time: Claude describes each change in a sentence and adds English keywords.
+A few MB to download, ~15 MB of RAM while its window is closed, no runtime and no system service. Search takes milliseconds because it is plain SQLite FTS5. The "meaning" is written once at index time: Claude describes each change in a sentence and adds English keywords.
 
 ## How changes are matched
 
@@ -45,8 +45,10 @@ Titles are also given to Claude by `enrich`, which makes the summaries better.
 Windows, one line in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.ps1 | iex"
+powershell -ExecutionPolicy Bypass -c "irm https://github.com/ognjen004028/atlas/releases/latest/download/atlas-installer.ps1 | iex; & $HOME\.local\bin\atlas.exe app"
 ```
+
+This installs Atlas and opens it. From then on it has an icon in the Start menu and on the desktop.
 
 Linux (x86_64 or arm64) and macOS (Apple silicon), one line in a terminal:
 
@@ -65,7 +67,7 @@ Any platform, built from the latest source (needs [Rust](https://rustup.rs)):
 cargo install --locked --git https://github.com/ognjen004028/atlas
 ```
 
-or build it yourself with `cargo build --release`. The binary is `target/release/atlas` (`atlas.exe` on Windows). Run `atlas version` to
+or build it yourself with `cargo build --release` (add `--features app` for the Windows app). The binary is `target/release/atlas` (`atlas.exe` on Windows). Run `atlas version` to
 see what you have installed and whether a newer release is out.
 
 ### Updating
@@ -77,15 +79,29 @@ atlas update
 downloads the latest release for your platform, checks it against its `.sha256`, checks that it runs, and puts it in
 place of the binary you ran, wherever that is.
 
-You rarely need to: while `atlas serve` runs, it looks for a newer release once a day and installs it by itself. The
-header then says the new version is ready, with its release notes and *Restart now*; otherwise it is used the next time
-Atlas starts. An agent's `atlas mcp` switches to the new version on its next request, in the same session. Builds in a
+You rarely need to: while Atlas runs, it looks for a newer release once a day and installs it by itself. The header
+then says the new version is ready, with its release notes and *Restart now*; otherwise it is used the next time Atlas
+starts, which the Windows app does by itself while its window is closed. An agent's `atlas mcp` switches to the new version on its next request, in the same session. Builds in a
 cargo `target` folder are never replaced on their own. `check_updates = false` in `atlas.toml` turns all of this off;
 `atlas update` works either way.
 
 ## Use
 
+### The Windows app
+
+Atlas in its own window, opened from its icon. It needs no terminal and no browser tab. Closing the window keeps Atlas
+in the tray, next to the clock, where it takes about as much memory as a small tool and opens at once; *Settings* has a
+choice to quit instead. The icon's menu can also fetch and index, restart into an update and quit.
+
+`atlas app` opens it from a terminal, and `atlas app --config <path>` makes it use, and remember, another `atlas.toml`.
+It takes a free port when the configured one is in use, so it runs next to an `atlas serve`.
+
+On Linux and macOS, `atlas serve --open` shows the same pages in your browser.
+
+### The command line
+
 ```powershell
+atlas app                               # the Windows app
 atlas serve --open                      # http://127.0.0.1:4377, and the setup on the first start
 atlas index --fetch                     # git fetch --all, then index what moved
 atlas enrich --limit 200                # optional: Claude describes changes for search
@@ -191,9 +207,10 @@ The tests build a throwaway git repo with a clean cherry-pick, a conflicting rep
 
 ```powershell
 cargo run -- serve --open          # the web UI on this folder's atlas.toml
+cargo run --bin atlas-app --features app   # the Windows app
 cargo test                         # the tests below
 cargo fmt --check                  # formatting (rustfmt.toml: 120 columns)
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features app -- -D warnings
 cargo deny check                   # licenses, sources, advisories (deny.toml)
 dist plan                          # what a release would build (cargo-dist)
 ```

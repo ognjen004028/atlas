@@ -374,7 +374,7 @@ function writeHash() {
 // Restores a bookmarked view: the tab, its text and filters, and the repo.
 function readHash() {
   const [tab, qs] = location.hash.slice(1).split('?');
-  if (!tab) return;
+  if (!tab) return runSearch();
   const p = new URLSearchParams(qs || '');
   if (tab === 'search' || tab === 'matrix') {
     const f = blankFilter();
@@ -412,7 +412,7 @@ async function runSearch() {
   const q = $('#q').value.trim();
   const count = $('#search-count');
   count.hidden = true;
-  if (!q && !activeCount(F.search)) return ($('#results').innerHTML = '');
+  if (nothingAsked()) return showLatest();
   try {
     const p = filterParams('search');
     p.set('q', q);
@@ -427,6 +427,17 @@ async function runSearch() {
   } catch (e) {
     $('#results').innerHTML = `<p class="empty">${esc(e.message)}</p>`;
   }
+}
+const nothingAsked = () => !$('#q').value.trim() && !activeCount(F.search);
+// With nothing asked, the newest changes, to have something to look at.
+async function showLatest() {
+  // An open-ended date counts as a filter, and filters alone list the newest first.
+  const p = new URLSearchParams({ q: '', repo: $('#repo').value, since: '2000-01-01', sort: 'newest', limit: 10 });
+  const latest = await api(`/api/search?${p}`).catch(() => []);
+  if (!nothingAsked()) return;
+  setHighlight('');
+  $('#results').innerHTML = latest.length ? `<p class="hint lead">The latest changes. Search by what a change does, or by a work item, pull request or commit.</p>${latest.map(card).join('')}` : '';
+  queueLight();
 }
 $('#results').addEventListener('click', (e) => {
   const c = e.target.closest('.card');
@@ -705,6 +716,7 @@ let polling = false;
 async function pollJob() {
   if (polling) return;
   polling = true;
+  let ran = false;
   try {
     for (;;) {
       const s = await api('/api/status');
@@ -713,9 +725,11 @@ async function pollJob() {
       renderJob(s.job);
       renderUpdate(s);
       if (!s.job.running) break;
+      ran = true;
       await new Promise((r) => setTimeout(r, 1500));
     }
     await loadRepos();
+    if (ran && nothingAsked()) showLatest();
   } finally {
     polling = false;
   }
@@ -928,6 +942,11 @@ function paint() {
   $('#set-state').textContent = dirty ? '● unsaved changes' : 'saved';
   $('#set-state').classList.toggle('dirty', dirty);
   $('#set-save').disabled = !dirty;
+  // The app asks before it closes on a draft.
+  if (dirty !== set.told && document.body.classList.contains('app')) {
+    set.told = dirty;
+    api('/api/app/unsaved', { method: 'POST', json: { unsaved: dirty } }).catch(() => {});
+  }
   $('#set-revert').disabled = !dirty;
 }
 ed.addEventListener('input', () => {
@@ -954,6 +973,7 @@ async function recheck() {
 // --- the visual side, drawn from the last check of the draft ---
 function setCheck(c) {
   set.check = c;
+  if (c.on_close) $('#set-close').value = c.on_close;
   if (c.repos.length) set.good = c;
   const g = set.good;
   if (g && set.repo >= g.repos.length) set.repo = 0;
@@ -1060,6 +1080,7 @@ $('#set-repo').addEventListener('change', () => {
   set.repo = +$('#set-repo').value;
   renderVisual();
 });
+$('#set-close').addEventListener('change', (e) => edit({ op: 'on_close', value: e.target.value }));
 $('#set-filter').addEventListener('input', renderRefs);
 $('#set-untracked').addEventListener('change', renderRefs);
 

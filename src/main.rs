@@ -1,27 +1,12 @@
-mod config;
-mod db;
-mod discover;
-mod enrich;
-mod git;
-mod index;
-mod mcp;
-mod query;
-mod remote;
-mod settings;
-mod setup;
-mod update;
-mod web;
-mod workitems;
-
-#[cfg(test)]
-mod tests;
-
 use anyhow::{Result, bail};
+use atlas::{app, config, db, enrich, index, mcp, query, update, web, workitems};
+use std::sync::Arc;
 use std::time::Instant;
 
 const USAGE: &str = "atlas: where is a feature, across your repos and release branches
 
 usage:
+  atlas app                    the desktop app: Atlas in its own window (Windows)
   atlas index [--fetch]        index tracked branches (only what moved)
   atlas enrich [--limit N]     have Claude describe changes for search (default 200)
   atlas serve [--open]         web UI on http://localhost:<port>; sets Atlas up on the first start
@@ -74,12 +59,15 @@ fn main() -> Result<()> {
         println!("updating atlas {} to {}", update::CURRENT, rel.version);
         let path = update::install(&rel, |step| println!("  {step}"))?;
         println!(
-            "atlas {} is at {}. Open agents switch to it on their next request; a running atlas serve offers a restart.\n\n{}",
+            "atlas {} is at {}. Open agents switch to it on their next request; an open Atlas offers a restart.\n\n{}",
             rel.version,
             path.display(),
             rel.notes
         );
         return Ok(());
+    }
+    if cmd == "app" {
+        return app::open(config_arg.as_deref(), |step| println!("{step}"));
     }
     if cmd == "serve" {
         return serve(config_arg.as_deref(), args[1..].iter().any(|a| a == "--open"));
@@ -190,8 +178,9 @@ fn serve(config_arg: Option<&str>, open: bool) -> Result<()> {
         eprintln!("atlas: not set up yet, open the page to choose your repositories");
     }
     let conn = db::open(&cfg.db)?;
-    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()?;
-    let end = rt.block_on(web::serve(cfg, path, conn, open))?;
+    let rt = web::runtime()?;
+    let state = web::AppState::new(cfg, Some(path), conn).hosted(Arc::new(Terminal { open: open.into() }));
+    let end = rt.block_on(web::serve(Arc::new(state)))?;
     // Do not wait for what still runs in the background, such as a download.
     rt.shutdown_background();
     if end == web::End::Restart {
@@ -200,6 +189,19 @@ fn serve(config_arg: Option<&str>, open: bool) -> Result<()> {
         update::start_over(&again)?;
     }
     Ok(())
+}
+
+/// `atlas serve`: says where the page is, and opens it the first time when asked to.
+struct Terminal {
+    open: std::sync::atomic::AtomicBool,
+}
+impl web::Host for Terminal {
+    fn listening(&self, url: &str) {
+        eprintln!("atlas: {url}");
+        if self.open.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            let _ = web::open_browser(url);
+        }
+    }
 }
 
 fn take_value(args: &mut Vec<String>, flag: &str) -> Option<String> {

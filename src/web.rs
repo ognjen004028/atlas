@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -33,6 +34,31 @@ pub struct AppState {
     rebind: tokio::sync::Notify,
     /// Ends `serve` so that the version just installed can take over.
     pub(crate) restart: tokio::sync::Notify,
+    host: Arc<dyn Host>,
+    /// The page has changes to atlas.toml that are not saved. Only told to the app, which must not close on them.
+    unsaved: AtomicBool,
+}
+
+/// The program around the server: a terminal, or the desktop app with its window and the system's dialogs.
+pub trait Host: Send + Sync {
+    /// The page is at `url`: once at the start, and again when a saved config moves it to another port.
+    fn listening(&self, _url: &str) {}
+    /// A newer version is in place and used from the next start.
+    fn updated(&self) {}
+    fn is_app(&self) -> bool {
+        false
+    }
+    /// The folder picked in the system's own dialog, if any.
+    fn pick_folder(&self) -> Option<PathBuf> {
+        None
+    }
+}
+struct NoHost;
+impl Host for NoHost {}
+
+/// The runtime `serve` runs on: one thread, and a few more for git, SQLite and downloads.
+pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()
 }
 
 /// Why `serve` ended.
@@ -52,12 +78,46 @@ impl AppState {
             update: Mutex::new(UpdateState::default()),
             rebind: tokio::sync::Notify::new(),
             restart: tokio::sync::Notify::new(),
+            host: Arc::new(NoHost),
+            unsaved: AtomicBool::new(false),
         }
+    }
+
+    pub fn hosted(self, host: Arc<dyn Host>) -> Self {
+        AppState { host, ..self }
     }
 
     /// The config in force. Saving in the Settings tab replaces it; work that has started keeps the one it took.
     pub fn cfg(&self) -> Arc<Config> {
         self.cfg.read().unwrap().clone()
+    }
+
+    /// The version that takes over at the next start, when one was installed.
+    pub fn installed(&self) -> Option<String> {
+        self.update.lock().unwrap().installed.clone()
+    }
+
+    pub fn unsaved(&self) -> bool {
+        self.unsaved.load(Ordering::Relaxed)
+    }
+
+    pub fn set_unsaved(&self, unsaved: bool) {
+        self.unsaved.store(unsaved, Ordering::Relaxed);
+    }
+
+    /// Fails while something runs that a restart would cut short.
+    pub fn may_restart(&self) -> Result<()> {
+        // One lock at a time: `install` takes them in the other order.
+        {
+            let job = self.job.lock().unwrap();
+            if job.running {
+                return Err(anyhow!("a job is running ({}); restart when it is done", job.kind));
+            }
+        }
+        if self.update.lock().unwrap().running {
+            return Err(anyhow!("an update is being installed; restart when it is done"));
+        }
+        Ok(())
     }
 }
 
@@ -175,33 +235,29 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
 }
 type ApiResult = Result<Json<Value>, ApiError>;
 
-pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool) -> Result<End> {
-    let state = Arc::new(AppState::new(cfg, Some(cfg_path), conn));
+pub async fn serve(state: Arc<AppState>) -> Result<End> {
     let app = router(state.clone());
+    let mut port = state.cfg().port;
+    let mut next = Some(listen(port, state.host.is_app()).await?);
     // Pick up branches that moved since the last run, without fetching.
     if state.cfg().problem.is_none() {
         spawn_index(state.clone(), false);
     }
     spawn_update_check(state.clone());
-    let mut port = state.cfg().port;
-    let mut first = true;
     loop {
-        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", state.cfg().port)).await {
-            Ok(l) => l,
-            // The port was free when the config was saved; if it is taken now, stay where we were.
-            Err(e) if !first => {
-                eprintln!("atlas: port {} is not free ({e}), staying on {port}", state.cfg().port);
-                tokio::net::TcpListener::bind(("127.0.0.1", port)).await?
-            }
-            Err(e) => return Err(e.into()),
+        let listener = match next.take() {
+            Some(l) => l,
+            None => match listen(state.cfg().port, false).await {
+                Ok(l) => l,
+                // The port was free when the config was saved; if it is taken now, stay where we were.
+                Err(e) => {
+                    eprintln!("atlas: {e:#}, staying on {port}");
+                    listen(port, false).await?
+                }
+            },
         };
         port = listener.local_addr()?.port();
-        let url = format!("http://127.0.0.1:{port}");
-        eprintln!("atlas: {url}");
-        if open && first {
-            let _ = open_browser(&url);
-        }
-        first = false;
+        state.host.listening(&format!("http://127.0.0.1:{port}"));
         let end = Arc::new(Mutex::new(None));
         let (e, st) = (end.clone(), state.clone());
         axum::serve(listener, app.clone())
@@ -220,9 +276,17 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
     }
 }
 
+/// `or_any` takes a free port when this one is in use: a window finds its page wherever it is, a bookmark does not.
+async fn listen(port: u16, or_any: bool) -> Result<tokio::net::TcpListener> {
+    match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Err(_) if or_any => Ok(tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?),
+        r => r.with_context(|| format!("port {port} is not free")),
+    }
+}
+
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(|State(s): S| async move { index_page(s.cfg().problem) }))
+        .route("/", get(|State(s): S| async move { index_page(s.cfg().problem, s.host.is_app()) }))
         .route("/assets/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
         .route("/api/repos", get(repos))
         .route("/api/search", get(search))
@@ -246,6 +310,8 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/setup/inspect", post(setup_inspect))
         .route("/api/setup/draft", post(setup_draft))
         .route("/api/setup/claude", post(setup_claude))
+        .route("/api/app/folder", post(app_folder))
+        .route("/api/app/unsaved", post(app_unsaved))
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }
@@ -277,7 +343,7 @@ pub(crate) fn is_local(host: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn open_browser(url: &str) -> std::io::Result<()> {
+pub fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         // Not `cmd /C start`, which would read a & in the link as the end of the command.
@@ -293,9 +359,9 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     }
 }
 
-/// The page, with the running version filled in so the header shows it before any request, and the class that opens it
-/// on setup or on a config that does not load.
-fn index_page(problem: Option<config::Problem>) -> Response {
+/// The page, with the running version filled in so the header shows it before any request, and the classes that open it
+/// on setup or on a config that does not load, and that show what only the app has.
+fn index_page(problem: Option<config::Problem>, app: bool) -> Response {
     let Some(f) = Assets::get("index.html") else { return StatusCode::NOT_FOUND.into_response() };
     let html = String::from_utf8_lossy(&f.data).replace("{{version}}", update::CURRENT);
     let state = match problem {
@@ -303,7 +369,7 @@ fn index_page(problem: Option<config::Problem>) -> Response {
         Some(config::Problem::Broken) => "broken",
         None => "",
     };
-    let html = html.replace("{{state}}", state);
+    let html = html.replace("{{state}}", &format!("{state}{}", if app { " app" } else { "" }));
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
 }
 
@@ -504,6 +570,7 @@ async fn auto_install(st: &Arc<AppState>, rel: update::Release) {
         let there = tokio::task::spawn_blocking(|| update::version_of(exe)).await;
         if matches!(there, Ok(Ok(v)) if v == rel.version) {
             st.update.lock().unwrap().installed = Some(rel.version.clone());
+            st.host.updated();
         }
     }
     let installed = st.update.lock().unwrap().installed.clone();
@@ -546,6 +613,8 @@ async fn install(s: &Arc<AppState>, rel: update::Release) -> Result<PathBuf> {
             let line = format!("atlas {version} is installed and used from the next start");
             s.job.lock().unwrap().note("update", "ok", &line);
             u.installed = Some(version);
+            drop(u);
+            s.host.updated();
             Ok(path)
         }
         Err(e) => {
@@ -558,15 +627,7 @@ async fn install(s: &Arc<AppState>, rel: update::Release) -> Result<PathBuf> {
 
 /// Ends this server so that the version now installed takes over, on the same address. Never in the middle of a job.
 async fn restart(State(s): S) -> ApiResult {
-    {
-        let job = s.job.lock().unwrap();
-        if job.running {
-            return Err(anyhow!("a job is running ({}); restart when it is done", job.kind).into());
-        }
-    }
-    if s.update.lock().unwrap().running {
-        return Err(anyhow!("an update is being installed; restart when it is done").into());
-    }
+    s.may_restart()?;
     // Answer first, then end.
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -614,7 +675,7 @@ async fn start_enrich(State(s): S, Query(q): Query<EnrichQ>) -> ApiResult {
 }
 
 /// Starts indexing every repo in the background; false when another job is running.
-fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
+pub fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
     if !st.job.lock().unwrap().start("index", if fetch { "fetching" } else { "indexing" }) {
         return false;
     }
@@ -851,12 +912,36 @@ async fn setup_draft(State(s): S, Json(r): Json<DraftReq>) -> ApiResult {
 async fn setup_claude(State(s): S) -> ApiResult {
     let path = cfg_path(&s)?;
     let bin = enrich::claude_bin(&s.cfg()).ok_or_else(|| anyhow!("Claude Code was not found on this computer"))?;
-    let exe = update::remember_exe()?;
-    let new = tokio::task::spawn_blocking(move || setup::connect_claude(&bin, exe, &path)).await??;
+    // The command line, also when the app asks: that is where the MCP server is.
+    let exe = update::sibling(update::CLI)?;
+    if !exe.exists() {
+        return Err(anyhow!("{} is missing: install Atlas again", exe.display()).into());
+    }
+    let new = tokio::task::spawn_blocking(move || setup::connect_claude(&bin, &exe, &path)).await??;
     s.job.lock().unwrap().note(
         "setup",
         "ok",
         if new { "Claude Code can ask Atlas now" } else { "Claude Code already had an atlas server" },
     );
     Ok(Json(json!({ "new": new })))
+}
+
+// --- the desktop app ---
+
+/// The system's folder dialog. The path is null when it was cancelled.
+async fn app_folder(State(s): S) -> ApiResult {
+    if !s.host.is_app() {
+        return Err(anyhow!("only the Atlas app can open a folder dialog").into());
+    }
+    let path = tokio::task::spawn_blocking(move || s.host.pick_folder()).await?;
+    Ok(Json(json!({ "path": path.map(|p| p.to_string_lossy().into_owned()) })))
+}
+
+#[derive(Deserialize)]
+struct UnsavedReq {
+    unsaved: bool,
+}
+async fn app_unsaved(State(s): S, Json(r): Json<UnsavedReq>) -> ApiResult {
+    s.set_unsaved(r.unsaved);
+    Ok(Json(json!({})))
 }
