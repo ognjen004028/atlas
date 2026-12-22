@@ -3,7 +3,7 @@ use regex::Regex;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct RawConfig {
     pub db: Option<String>,
     /// Only commits newer than this are indexed: "2025-06-01" or "12 months ago".
@@ -73,6 +73,18 @@ pub struct Config {
     pub port: u16,
     pub check_updates: bool,
     pub repos: Vec<RepoConfig>,
+    /// Why there are no repos, when `load_or_setup` could not read any.
+    pub problem: Option<Problem>,
+}
+
+/// What keeps `atlas serve` from having a config in force. The page then sets Atlas up, or shows the file's error.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Problem {
+    /// No file yet, or one without a single repo.
+    Missing,
+    /// There is a file, but it does not load.
+    Broken,
 }
 
 #[derive(Clone)]
@@ -154,26 +166,59 @@ pub fn expand(p: &str) -> PathBuf {
     }
 }
 
-/// --config flag, then ATLAS_CONFIG, then ./atlas.toml, then ~/.atlas/atlas.toml
-pub fn locate(explicit: Option<&str>) -> Result<PathBuf> {
+/// ~/.atlas/atlas.toml: the last place looked at, and where setup writes one.
+pub fn default_path() -> PathBuf {
+    home_dir().join(".atlas").join("atlas.toml")
+}
+
+/// --config flag, then ATLAS_CONFIG, then ./atlas.toml, then ~/.atlas/atlas.toml. A file named by the first two is
+/// returned whether it exists or not, so that a mistyped path is an error rather than a new file.
+pub fn find(explicit: Option<&str>) -> Option<PathBuf> {
     if let Some(p) = explicit {
-        return Ok(expand(p));
+        return Some(expand(p));
     }
     if let Ok(p) = std::env::var("ATLAS_CONFIG") {
-        return Ok(expand(&p));
+        return Some(expand(&p));
     }
-    let local = PathBuf::from("atlas.toml");
-    if local.exists() {
-        return Ok(local);
+    [PathBuf::from("atlas.toml"), default_path()].into_iter().find(|p| p.exists())
+}
+
+pub fn locate(explicit: Option<&str>) -> Result<PathBuf> {
+    find(explicit).with_context(|| {
+        format!(
+            "no atlas.toml found (tried --config, ATLAS_CONFIG, ./atlas.toml, {}). Run `atlas serve --open` to set \
+             Atlas up, or start from a copy of atlas.example.toml.",
+            default_path().display()
+        )
+    })
+}
+
+/// The config at `path` for a server whose page can fix what is wrong with it: without repos and with `problem` set
+/// when there is no such file, no repo in it, or an error, which is returned as well.
+pub fn load_or_setup(path: &Path) -> (Config, Option<anyhow::Error>) {
+    let blank = |raw: Option<RawConfig>, problem| {
+        let raw = raw.map(|r| RawConfig { repos: vec![], ..r }).unwrap_or_default();
+        let cfg = build(raw).expect("nothing to go wrong without repos");
+        Config { problem: Some(problem), ..cfg }
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (blank(None, Problem::Missing), None),
+        Err(e) => {
+            let e = anyhow::Error::from(e).context(format!("reading {}", path.display()));
+            return (blank(None, Problem::Broken), Some(e));
+        }
+    };
+    let parse = || toml::from_str::<RawConfig>(&text).with_context(|| format!("parsing {}", path.display()));
+    match parse() {
+        Ok(raw) if raw.repos.is_empty() => (blank(Some(raw), Problem::Missing), None),
+        Ok(raw) => match from_raw(raw, path) {
+            Ok(cfg) => (cfg, None),
+            // Its port and database still count: the page comes up where it always does.
+            Err(e) => (blank(parse().ok(), Problem::Broken), Some(e)),
+        },
+        Err(e) => (blank(None, Problem::Broken), Some(e)),
     }
-    let global = home_dir().join(".atlas").join("atlas.toml");
-    if global.exists() {
-        return Ok(global);
-    }
-    bail!(
-        "no atlas.toml found (tried --config, ATLAS_CONFIG, ./atlas.toml, {}). Copy atlas.example.toml to start.",
-        global.display()
-    )
 }
 
 pub fn load(path: &Path) -> Result<Config> {
@@ -186,6 +231,10 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
     if raw.repos.is_empty() {
         bail!("{} has no [[repo]] entries", path.display());
     }
+    build(raw)
+}
+
+fn build(raw: RawConfig) -> Result<Config> {
     let mut repos = Vec::new();
     for r in raw.repos {
         let branches = r
@@ -257,5 +306,6 @@ pub fn from_raw(raw: RawConfig, path: &Path) -> Result<Config> {
         port: raw.port.unwrap_or(4377),
         check_updates: raw.check_updates.unwrap_or(true),
         repos,
+        problem: None,
     })
 }

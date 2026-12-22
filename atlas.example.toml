@@ -1,4 +1,5 @@
-# Copy to atlas.toml (next to atlas.exe, or ~/.atlas/atlas.toml) and fill in.
+# Every key atlas.toml takes. `atlas serve --open` writes one for you on the first start; to do it by hand, copy this to
+# ~/.atlas/atlas.toml (or atlas.toml in the folder you start atlas from) and fill in.
 # atlas.toml is in .gitignore: keep real paths, remote names and org URLs out of git.
 
 # Only commits newer than this are indexed. Anything `git rev-list --since` accepts.
