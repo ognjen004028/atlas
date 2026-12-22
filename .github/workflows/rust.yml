@@ -18,6 +18,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # No debug info, and LLVM's linker (it comes with Rust) instead of Microsoft's: together they take about 8 s off
+  # compiling the tests on Windows. Panics still name their line.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 jobs:
   lint:
@@ -33,7 +37,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
+      # The tests build git repos in the temp folder: on the runner's D: drive they run about twice as fast as on C:.
       - run: cargo test
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
 
   test-unix:
     strategy:
