@@ -718,29 +718,60 @@ async function pollJob() {
     polling = false;
   }
 }
-// A newer release the server's daily check found: a link next to the version, opening its notes and Update.
+// A newer release. The server installs it by itself, and the header then says it is ready: a restart, now or whenever
+// Atlas next starts, uses it. Where the server does not install it (your own build, or a failure), the link offers that.
+const updateKey = (u) => (u.installed ? `ready ${u.installed}` : u.available ? u.available.version : '');
+let restarting = false;
 function renderUpdate(s) {
+  if (restarting) return;
   const u = s.update || {};
   const rel = u.available;
   const link = $('#update-open');
-  link.hidden = !rel || (!u.installed && localStorage.getItem('atlas.update.hidden') === rel.version);
+  link.hidden = !rel || localStorage.getItem('atlas.update.hidden') === updateKey(u);
   if (link.hidden) return closeDrop($('#update'));
-  link.textContent = u.installed ? `${u.installed} installed, restart to use it` : u.running ? `Installing ${rel.version}…` : u.error ? 'Update failed' : `${rel.version} available`;
+  link.textContent = u.installed ? `${u.installed} ready` : u.running ? `Installing ${rel.version}…` : u.error ? 'Update failed' : `${rel.version} available`;
   $('#update').className = 'drop' + (u.error ? ' err' : '');
   $('#update-msg').textContent = u.installed
-    ? `Atlas ${u.installed} is installed. Restart atlas serve (and agents' atlas mcp) to use it.`
+    ? `Atlas ${u.installed} is installed. It's used the next time Atlas starts.`
     : u.running
       ? `Installing Atlas ${rel.version}…`
       : u.error
         ? `Updating to ${rel.version} failed: ${u.error}`
         : `Atlas ${rel.version} is out. You have ${s.version}.`;
-  $('#update-notes').textContent = u.installed ? '' : rel.notes || '';
-  $('#update-go').hidden = !!u.installed;
+  $('#update-notes').innerHTML = notesHtml(rel.notes);
   $('#update-go').disabled = !!u.running;
-  $('#update-go').textContent = u.error ? 'Try again' : 'Update';
+  $('#update-go').dataset.does = u.installed ? 'restart' : 'install';
+  $('#update-go').textContent = u.installed ? 'Restart now' : u.error ? 'Try again' : 'Update';
+}
+
+// Restarts the server into the installed version, waits until that one answers, and loads its page at the same view.
+async function restartAtlas() {
+  if (set.loaded && ed.value !== set.base) {
+    $('#update-msg').textContent = 'You have unsaved settings. Save or revert them, then restart.';
+    return;
+  }
+  const say = (text) => ($('#update-msg').textContent = text);
+  const { version, update } = await api('/api/status');
+  try {
+    await api('/api/restart', { method: 'POST' });
+  } catch (e) {
+    return say(`Atlas did not restart: ${e.message}`);
+  }
+  restarting = true;
+  $('#update-go').disabled = true;
+  say(`Restarting into ${update.installed}…`);
+  for (const until = Date.now() + 30000; Date.now() < until; ) {
+    await new Promise((r) => setTimeout(r, 400));
+    const s = await api('/api/status').catch(() => null);
+    if (s && s.version !== version) return location.reload();
+  }
+  restarting = false;
+  $('#update-go').disabled = false;
+  say('Atlas has not come back yet. Start it again, then reload this page.');
 }
 $('#update-open').addEventListener('click', () => toggleDrop($('#update')));
 $('#update-go').addEventListener('click', async () => {
+  if ($('#update-go').dataset.does === 'restart') return restartAtlas();
   $('#update-go').disabled = true;
   $('#update-msg').textContent = 'Downloading and checking the new release…';
   await api('/api/update', { method: 'POST' }).catch(() => {});
@@ -748,7 +779,7 @@ $('#update-go').addEventListener('click', async () => {
 });
 $('#update-hide').addEventListener('click', async () => {
   const s = await api('/api/status');
-  if (s.update && s.update.available) localStorage.setItem('atlas.update.hidden', s.update.available.version);
+  if (s.update) localStorage.setItem('atlas.update.hidden', updateKey(s.update));
   closeDrop($('#update'));
   $('#update-open').hidden = true;
 });
@@ -792,7 +823,7 @@ document.addEventListener('keydown', (e) => {
     if (sel) openChange(sel.dataset.id);
   }
 });
-// The daily check runs while the page is open: look again now and then.
+// The server looks for updates while the page is open: look again now and then.
 setInterval(pollJob, 10 * 60 * 1000);
 
 $('#btn-index').addEventListener('click', async () => {

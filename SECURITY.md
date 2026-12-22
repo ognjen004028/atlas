@@ -15,5 +15,7 @@ The areas I care about most:
   than the configured one.
 - **Untrusted text**: commit messages, branch names, work item titles or config values that get atlas to run a program
   or git command it shouldn't. Port scripts are only printed, never run by atlas.
+- **Updates**: atlas installs new releases by itself, so any way to make it fetch or run something other than its own
+  release.
 - **The local servers**: the web UI (`atlas serve`) or MCP server (`atlas mcp`) exposing or changing more than they
   should, or being reachable from other machines.

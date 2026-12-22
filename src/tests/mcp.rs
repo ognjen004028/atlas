@@ -1,9 +1,11 @@
 //! The MCP server one JSON-RPC line at a time: the protocol methods, every tool, and errors.
 
 use super::{Fixture, indexed};
-use crate::mcp;
+use crate::mcp::{self, Successor};
 use rusqlite::Connection;
 use serde_json::{Value, json};
+use std::cell::Cell;
+use std::io::{BufRead, BufReader, Write};
 
 fn rpc(f: &Fixture, conn: &Connection, msg: Value) -> Value {
     let reply = mcp::handle(&f.cfg, conn, &msg.to_string()).unwrap().expect("a reply");
@@ -122,4 +124,47 @@ fn tool_errors_are_results_not_protocol_errors() {
     let (text, err) = tool(&f, &conn, "drop_tables", json!({}));
     assert!(err);
     assert_eq!(text, "unknown tool drop_tables");
+}
+
+/// The replies a client gets for requests 1 to 5 when an update lands before request `swap`. The stand-in for the new
+/// version answers over a pipe and says it is "new".
+fn conversation(swap: usize, starts: bool) -> Vec<(i64, String)> {
+    let requests: String = (1..=5).map(|id| format!("{{\"id\":{id}}}\n")).collect();
+    let reply = |who: &str, line: &str| {
+        let id = serde_json::from_str::<Value>(line).unwrap()["id"].as_i64().unwrap();
+        json!({ "id": id, "from": who })
+    };
+    let asked = Cell::new(0);
+    let successor = || {
+        asked.set(asked.get() + 1);
+        if asked.get() != swap || !starts {
+            return None;
+        }
+        let (their_input, input) = std::io::pipe().unwrap();
+        let (output, mut their_output) = std::io::pipe().unwrap();
+        std::thread::spawn(move || {
+            for line in BufReader::new(their_input).lines() {
+                writeln!(their_output, "{}", reply("new", &line.unwrap())).unwrap();
+            }
+        });
+        Some(Successor { input: Box::new(input), output: Box::new(output) })
+    };
+    let mut out = Vec::new();
+    mcp::talk(requests.as_bytes(), &mut out, |line| Ok(Some(reply("old", line))), successor).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .map(|v| (v["id"].as_i64().unwrap(), v["from"].as_str().unwrap().to_string()))
+        .collect()
+}
+
+#[test]
+fn an_updated_binary_takes_over_without_losing_or_repeating_a_request() {
+    let who = |swap: usize| (1..=5).map(|i| (i, if i as usize >= swap { "new" } else { "old" }.to_string())).collect();
+    for swap in [1, 3, 5] {
+        let want: Vec<(i64, String)> = who(swap);
+        assert_eq!(conversation(swap, true), want, "swapped before request {swap}");
+    }
+    let stays: Vec<(i64, String)> = who(9);
+    assert_eq!(conversation(3, false), stays, "a new version that does not start leaves the old one answering");
 }

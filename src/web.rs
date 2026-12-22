@@ -15,8 +15,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 #[derive(RustEmbed)]
 #[folder = "web/"]
@@ -31,6 +31,15 @@ pub struct AppState {
     pub update: Mutex<UpdateState>,
     /// Wakes `serve` to listen again, on the port of the config just saved.
     rebind: tokio::sync::Notify,
+    /// Ends `serve` so that the version just installed can take over.
+    pub(crate) restart: tokio::sync::Notify,
+}
+
+/// Why `serve` ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    Quit,
+    Restart,
 }
 
 impl AppState {
@@ -42,6 +51,7 @@ impl AppState {
             job: Mutex::new(Job::default()),
             update: Mutex::new(UpdateState::default()),
             rebind: tokio::sync::Notify::new(),
+            restart: tokio::sync::Notify::new(),
         }
     }
 
@@ -135,12 +145,12 @@ impl Job {
     }
 }
 
-/// A newer release, found by the daily check, and what became of installing it from the page.
+/// A newer release, found by the daily check, and what became of installing it.
 #[derive(Default, Clone, serde::Serialize)]
 pub struct UpdateState {
     pub available: Option<update::Release>,
     pub running: bool,
-    /// The version now in place of the binary: running `atlas serve` needs a restart to use it.
+    /// The version now in place of the binary, used from the next start or `POST /api/restart`.
     pub installed: Option<String>,
     pub error: Option<String>,
 }
@@ -160,7 +170,7 @@ impl<E: Into<anyhow::Error>> From<E> for ApiError {
 }
 type ApiResult = Result<Json<Value>, ApiError>;
 
-pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool) -> Result<()> {
+pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool) -> Result<End> {
     let state = Arc::new(AppState::new(cfg, Some(cfg_path), conn));
     let app = router(state.clone());
     // Pick up branches that moved since the last run, without fetching.
@@ -185,18 +195,20 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
             let _ = open_browser(&url);
         }
         first = false;
-        let quit = Arc::new(AtomicBool::new(false));
-        let (q, st) = (quit.clone(), state.clone());
+        let end = Arc::new(Mutex::new(None));
+        let (e, st) = (end.clone(), state.clone());
         axum::serve(listener, app.clone())
             .with_graceful_shutdown(async move {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => q.store(true, Ordering::SeqCst),
-                    _ = st.rebind.notified() => {}
-                }
+                let why = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => Some(End::Quit),
+                    _ = st.restart.notified() => Some(End::Restart),
+                    _ = st.rebind.notified() => None,
+                };
+                *e.lock().unwrap() = why;
             })
             .await?;
-        if quit.load(Ordering::SeqCst) {
-            return Ok(());
+        if let Some(end) = *end.lock().unwrap() {
+            return Ok(end);
         }
     }
 }
@@ -217,6 +229,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/index", post(start_index))
         .route("/api/enrich", post(start_enrich))
         .route("/api/update", post(start_update))
+        .route("/api/restart", post(restart))
         .route("/api/settings", get(settings_get).post(settings_save))
         .route("/api/settings/check", post(settings_check))
         .route("/api/settings/edit", post(settings_edit))
@@ -255,7 +268,8 @@ pub(crate) fn is_local(host: &str) -> bool {
 fn open_browser(url: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn().map(|_| ())
+        // Not `cmd /C start`, which would read a & in the link as the end of the command.
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn().map(|_| ())
     }
     #[cfg(target_os = "macos")]
     {
@@ -440,35 +454,62 @@ async fn status(State(s): S) -> ApiResult {
     })))
 }
 
-/// Looks for a newer release now and every few hours (GitHub is asked at most once a day), unless turned off.
+/// Looks for a newer release now and every few hours (GitHub is asked at most once a day) and installs it, unless
+/// turned off. This server keeps running the old version until it restarts.
 fn spawn_update_check(st: Arc<AppState>) {
     tokio::spawn(async move {
         loop {
             if st.cfg().check_updates {
                 let found = tokio::task::spawn_blocking(|| update::check(update::DAY)).await;
                 if let Ok(Ok(found)) = found {
-                    st.update.lock().unwrap().available = found;
+                    st.update.lock().unwrap().available = found.clone();
+                    if let Some(rel) = found {
+                        auto_install(&st, rel).await;
+                    }
                 }
             } else {
                 st.update.lock().unwrap().available = None;
             }
-            tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         }
     });
 }
 
-/// Installs the release the daily check found in place of this binary. This server keeps running the old one.
+/// Installs a release the background check found. What goes wrong shows in the header and the job log, and is tried
+/// again at the next check.
+async fn auto_install(st: &Arc<AppState>, rel: update::Release) {
+    let Ok(exe) = update::remember_exe() else { return };
+    // `atlas update`, or another atlas on this machine, may have been first.
+    if update::replaced() {
+        let there = tokio::task::spawn_blocking(|| update::version_of(exe)).await;
+        if matches!(there, Ok(Ok(v)) if v == rel.version) {
+            st.update.lock().unwrap().installed = Some(rel.version.clone());
+        }
+    }
+    let installed = st.update.lock().unwrap().installed.clone();
+    if update::should_install(&rel.version, st.cfg().check_updates, installed.as_deref(), exe) {
+        let _ = install(st, rel).await;
+    }
+}
+
+/// Installs the release the background check found now, for when that check could not or was not meant to.
 async fn start_update(State(s): S) -> ApiResult {
-    let rel = {
+    let rel = s.update.lock().unwrap().available.clone().ok_or_else(|| anyhow!("no newer release is known"))?;
+    let version = rel.version.clone();
+    let path = install(&s, rel).await?;
+    Ok(Json(json!({ "installed": version, "path": path.to_string_lossy() })))
+}
+
+/// Puts `rel` in place of this binary. One at a time.
+async fn install(s: &Arc<AppState>, rel: update::Release) -> Result<PathBuf> {
+    {
         let mut u = s.update.lock().unwrap();
         if u.running {
-            return Err(anyhow!("an update is already running").into());
+            return Err(anyhow!("an update is already running"));
         }
-        let rel = u.available.clone().ok_or_else(|| anyhow!("no newer release is known"))?;
         u.running = true;
         u.error = None;
-        rel
-    };
+    }
     let version = rel.version.clone();
     s.job.lock().unwrap().note("update", "info", &format!("updating atlas {} to {version}", update::CURRENT));
     let st = s.clone();
@@ -482,17 +523,36 @@ async fn start_update(State(s): S) -> ApiResult {
     u.running = false;
     match result {
         Ok(path) => {
-            let line = format!("atlas {version} is at {}: restart atlas serve to use it", path.display());
+            let line = format!("atlas {version} is installed and used from the next start");
             s.job.lock().unwrap().note("update", "ok", &line);
-            u.installed = Some(version.clone());
-            Ok(Json(json!({ "installed": version, "path": path.to_string_lossy() })))
+            u.installed = Some(version);
+            Ok(path)
         }
         Err(e) => {
             s.job.lock().unwrap().note("update", "error", &format!("update failed: {e:#}"));
             u.error = Some(format!("{e:#}"));
-            Err(e.into())
+            Err(e)
         }
     }
+}
+
+/// Ends this server so that the version now installed takes over, on the same address. Never in the middle of a job.
+async fn restart(State(s): S) -> ApiResult {
+    {
+        let job = s.job.lock().unwrap();
+        if job.running {
+            return Err(anyhow!("a job is running ({}); restart when it is done", job.kind).into());
+        }
+    }
+    if s.update.lock().unwrap().running {
+        return Err(anyhow!("an update is being installed; restart when it is done").into());
+    }
+    // Answer first, then end.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        s.restart.notify_one();
+    });
+    Ok(Json(json!({ "restarting": true })))
 }
 
 #[derive(Deserialize)]
@@ -688,7 +748,7 @@ async fn settings_save(State(s): S, Json(r): Json<SaveReq>) -> ApiResult {
         // Answer first, then move: the page follows to the new port.
         let st = s.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             st.rebind.notify_one();
         });
     }

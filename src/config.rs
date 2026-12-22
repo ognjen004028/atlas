@@ -15,7 +15,7 @@ pub struct RawConfig {
     /// Template for the "Port" link: {repo} {key} {branch} {shas}
     pub porter_url: Option<String>,
     pub port: Option<u16>,
-    /// Look for a newer release once a day while `atlas serve` runs (default true).
+    /// Look for a newer release once a day while `atlas serve` runs, and install it (default true).
     pub check_updates: Option<bool>,
     #[serde(default, rename = "repo")]
     pub repos: Vec<RawRepo>,

@@ -1,12 +1,14 @@
 //! Minimal MCP server over stdio (newline-delimited JSON-RPC 2.0). Few tools, no runtime.
 
 use crate::config::Config;
-use crate::{db, index, query};
-use anyhow::{Context, Result};
+use crate::{db, index, query, update};
+use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 use serde_json::{Value, json};
-use std::io::{BufRead, Write};
-use std::sync::Arc;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 fn tools() -> Value {
     json!([
@@ -71,15 +73,82 @@ pub fn run(cfg: Config, conn: Connection) -> Result<()> {
             }
         });
     }
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        if let Some(reply) = handle(&cfg, &conn, &line?)? {
-            writeln!(stdout, "{reply}")?;
-            stdout.flush()?;
+    let mut tried = false;
+    let successor = || {
+        if tried || !update::replaced() {
+            return None;
+        }
+        tried = true;
+        start_successor().inspect_err(|e| eprintln!("atlas: staying on {}: {e:#}", update::CURRENT)).ok()
+    };
+    talk(std::io::stdin().lock(), std::io::stdout(), |line| handle(&cfg, &conn, line), successor)
+}
+
+/// A newer atlas that takes over the conversation: what it reads, and what it answers.
+pub(crate) struct Successor {
+    pub input: Box<dyn Write>,
+    pub output: Box<dyn Read + Send>,
+}
+
+/// Answers the client line by line. Once an update has put a newer binary in place, `successor` starts it, and that
+/// line and every later one go to it: no request keeps anything here that the next one needs, so the client cannot
+/// tell. This process stays between the two, because the client only knows this one.
+pub(crate) fn talk(
+    input: impl BufRead,
+    mut output: impl Write + Send,
+    answer: impl Fn(&str) -> Result<Option<Value>>,
+    mut successor: impl FnMut() -> Option<Successor>,
+) -> Result<()> {
+    let mut lines = input.lines();
+    while let Some(line) = lines.next() {
+        let line = line?;
+        if let Some(mut next) = successor() {
+            return std::thread::scope(|s| {
+                let replies = s.spawn(move || std::io::copy(&mut next.output, &mut output));
+                for line in std::iter::once(Ok(line)).chain(lines) {
+                    writeln!(next.input, "{}", line?)?;
+                    next.input.flush()?;
+                }
+                // The end of the input ends it too, once it has answered everything.
+                drop(next.input);
+                replies.join().map_err(|_| anyhow!("passing on replies failed"))??;
+                Ok(())
+            });
+        }
+        if let Some(reply) = answer(&line)? {
+            writeln!(output, "{reply}")?;
+            output.flush()?;
         }
     }
     Ok(())
+}
+
+/// Starts the binary now in place of this one with the same arguments, and has it answer a ping before it is trusted
+/// with the conversation: one that cannot read the config or the index ends here, and this process carries on.
+fn start_successor() -> Result<Successor> {
+    let mut c = Command::new(update::remember_exe()?);
+    c.args(std::env::args_os().skip(1)).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = update::no_window(&mut c).spawn().context("starting the new version")?;
+    let mut input = child.stdin.take().context("no stdin")?;
+    let mut output = BufReader::new(child.stdout.take().context("no stdout")?);
+    let (tx, rx) = mpsc::channel();
+    let ping = json!({ "jsonrpc": "2.0", "id": "atlas-takes-over", "method": "ping" });
+    let asked = writeln!(input, "{ping}").and_then(|()| input.flush());
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let read = output.read_line(&mut line);
+        let _ = tx.send((read.map(|_| line), output));
+    });
+    match (asked, rx.recv_timeout(Duration::from_secs(10))) {
+        (Ok(()), Ok((Ok(line), output))) if line.contains("atlas-takes-over") => {
+            Ok(Successor { input: Box::new(input), output: Box::new(output) })
+        }
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("the new version does not answer")
+        }
+    }
 }
 
 /// The JSON-RPC response to one line from the client, or None for blank lines, unparseable lines and notifications.
