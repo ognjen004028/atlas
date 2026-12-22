@@ -1,11 +1,14 @@
 //! Enrich without the Claude CLI: the batching, halving and storing around the describer, the cache that survives
 //! a rebuild, and the parsing of the CLI's JSON envelope.
 
-use super::{commit, fixture};
+use super::{commit, fixture, indexed, tick};
 use crate::config::RepoConfig;
 use crate::enrich::{self, Item, Pending, Reply};
 use crate::{db, index, query};
 use serde_json::json;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -22,9 +25,7 @@ fn describe_all(batch: &[Pending]) -> Vec<Item> {
 
 #[test]
 fn describes_newest_first_up_to_the_limit() {
-    let f = fixture("enrich-limit");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("enrich-limit");
     assert_eq!(enrich::pending_count(&conn).unwrap(), 6);
 
     let seen: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
@@ -68,9 +69,7 @@ fn describes_newest_first_up_to_the_limit() {
 
 #[test]
 fn unusable_replies_are_asked_again_in_halves() {
-    let f = fixture("enrich-split");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("enrich-split");
     let bad = query::where_is(&conn, &f.cfg, "excel", None).unwrap()[0]["key"].as_str().unwrap().to_string();
 
     let batches: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
@@ -91,7 +90,7 @@ fn unusable_replies_are_asked_again_in_halves() {
     let batches = batches.into_inner().unwrap();
     assert_eq!(done, 6);
     assert_eq!(batches[0].len(), 6);
-    // Where the bad change sits in the batch (changes in the same second have no fixed order) decides which halves
+    // Where the bad change sits in the batch decides which halves
     // are asked; in the end it is asked alone, and every other change is asked for in exactly one usable batch.
     assert!(batches.contains(&vec![bad.clone()]), "halved down to the one change that keeps failing: {batches:?}");
     let mut good: Vec<&String> = batches.iter().filter(|b| !b.contains(&bad)).flatten().collect();
@@ -110,9 +109,7 @@ fn unusable_replies_are_asked_again_in_halves() {
 
 #[test]
 fn a_failing_describer_stops_the_run_and_stores_nothing() {
-    let f = fixture("enrich-fail");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("enrich-fail");
     let calls = AtomicUsize::new(0);
     let err = enrich::run_with(
         &conn,
@@ -132,9 +129,7 @@ fn a_failing_describer_stops_the_run_and_stores_nothing() {
 
 #[test]
 fn descriptions_are_searchable_and_survive_a_rebuild() {
-    let f = fixture("enrich-cache");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, mut conn) = indexed("enrich-cache");
     enrich::run_with(
         &conn,
         &f.cfg,
@@ -183,12 +178,34 @@ fn reads_the_cli_envelope() {
     assert_eq!(outer(false, &envelope("", true), "auth expired"), "claude failed: auth expired");
 }
 
+/// `n` one-file commits on main in a single git process, for the tests that need more than a handful. The working tree
+/// stays as it was.
+fn commit_many(repo: &Path, n: usize) {
+    let mut stream = String::new();
+    for i in 0..n {
+        let msg = format!("feat: extra change number {i}");
+        let from = if i == 0 { "from refs/heads/main^0\n" } else { "" };
+        stream += &format!(
+            "commit refs/heads/main\ncommitter Test <test@example.com> {} +0000\ndata {}\n{msg}\n{from}M 100644 inline extra{i}.txt\ndata 2\nx\n\n",
+            tick(),
+            msg.len(),
+        );
+    }
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("git fast-import");
+    child.stdin.take().unwrap().write_all(stream.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 /// The fixture plus `n` more changes, enough for several batches of 20.
 fn many_changes(name: &str, n: usize, parallel: usize) -> (super::Fixture, rusqlite::Connection) {
     let mut f = fixture(name);
-    for i in 0..n {
-        commit(&f.repo, &format!("extra{i}.txt"), "x\n", &format!("feat: extra change number {i}"));
-    }
+    commit_many(&f.repo, n);
     f.cfg.enrich_parallel = parallel;
     let mut conn = db::open(&f.cfg.db).unwrap();
     index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();

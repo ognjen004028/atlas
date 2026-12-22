@@ -1,7 +1,7 @@
 name: rust
 
 # Lint and the required tests run on Windows, the main platform. test-unix runs the same tests on the other released
-# platforms.
+# platforms. All jobs use the stable Rust that GitHub's runners come with, which saves installing one.
 on:
   push:
     branches: [main]
@@ -10,17 +10,24 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request stops the run of the one before it. Runs on main always finish: they fill the cache that
+# pull requests start from.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
+  # No debug info, and LLVM's linker (it comes with Rust) instead of Microsoft's: together they take about 8 s off
+  # compiling the tests on Windows. Panics still name their line.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
 
 jobs:
   lint:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
@@ -29,9 +36,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The tests build git repos in the temp folder: on the runner's D: drive they run about twice as fast as on C:.
       - run: cargo test
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
 
   test-unix:
     strategy:
@@ -41,7 +51,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test
 

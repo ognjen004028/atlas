@@ -6,8 +6,12 @@
 use crate::config::{self, Config, RawConfig};
 use crate::query::{self, Status};
 use crate::{db, index, workitems};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 mod enrich;
 mod filters;
@@ -16,24 +20,39 @@ mod settings;
 mod update;
 mod web;
 
+/// The commit clock: a second later on every call, counted from yesterday. Atlas takes the earliest commit of a part as
+/// its original and the rest as copies, so a copy has to be younger than its original, as in real history. Git's own
+/// times are whole seconds: two commits in a row would often share one.
+fn tick() -> i64 {
+    static CLOCK: LazyLock<AtomicI64> = LazyLock::new(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+        AtomicI64::new(now - 86_400)
+    });
+    CLOCK.fetch_add(1, Ordering::SeqCst)
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git").arg("-C").arg(dir).args(args).output().expect("git");
+    let date = format!("@{} +0000", tick());
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .expect("git");
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-fn commit(dir: &Path, file: &str, content: &str, msg: &str) -> String {
+fn commit(dir: &Path, file: &str, content: &str, msg: &str) {
     std::fs::write(dir.join(file), content).unwrap();
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-q", "-m", msg]);
-    git(dir, &["rev-parse", "HEAD"])
 }
 
-/// Waits until the committer time (whole seconds) has moved on. Atlas takes the earliest commit of a part as its
-/// original and the rest as copies, as in real history; a copy made in the same second as its original would make
-/// that choice a coin flip.
-fn after_a_second() {
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+fn head(dir: &Path) -> String {
+    git(dir, &["rev-parse", "HEAD"])
 }
 
 struct Fixture {
@@ -48,44 +67,65 @@ impl Drop for Fixture {
     }
 }
 
-fn fixture(name: &str) -> Fixture {
-    let root = std::env::temp_dir().join(format!("atlas-test-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
-    let repo = root.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q", "-b", "main"]);
-    git(&repo, &["config", "user.email", "test@example.com"]);
-    git(&repo, &["config", "user.name", "Test"]);
-    git(&repo, &["config", "commit.gpgsign", "false"]);
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("atlas-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
 
-    commit(&repo, "base.txt", "base\n", "chore: initial");
-    git(&repo, &["branch", "release"]);
+fn build_demo(repo: &Path) {
+    git(repo, &["init", "-q", "--template=", "-b", "main"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    // No housekeeping process after each commit, and no waiting for the disk: these repos live for seconds.
+    git(repo, &["config", "maintenance.auto", "false"]);
+    git(repo, &["config", "core.fsync", "none"]);
+
+    commit(repo, "base.txt", "base\n", "chore: initial");
+    git(repo, &["branch", "release"]);
 
     // A: on main, cherry-picked cleanly to release.
-    let a = commit(&repo, "watermark.txt", "watermark on pdf\n", "feat: 123456 add watermark to pdf export");
+    commit(repo, "watermark.txt", "watermark on pdf\n", "feat: 123456 add watermark to pdf export");
+    let a = head(repo);
     // B: on main, replayed on release with a different diff (conflict resolved by hand).
-    commit(&repo, "votes.txt", "show vote comments\n", "fix: 234567 show vote comments under the vote row");
+    commit(repo, "votes.txt", "show vote comments\n", "fix: 234567 show vote comments under the vote row");
     // C: on main only.
-    commit(&repo, "excel.txt", "export to excel\n", "feat: export submissions to excel");
+    commit(repo, "excel.txt", "export to excel\n", "feat: export submissions to excel");
     // V: on main only, touches only the auth stack: variant-only.
     std::fs::create_dir_all(repo.join("auth")).unwrap();
-    commit(&repo, "auth/msal.config.ts", "token refresh\n", "chore: wire token refresh");
+    commit(repo, "auth/msal.config.ts", "token refresh\n", "chore: wire token refresh");
 
-    after_a_second();
-    git(&repo, &["checkout", "-q", "release"]);
-    git(&repo, &["cherry-pick", &a]);
+    git(repo, &["checkout", "-q", "release"]);
+    git(repo, &["cherry-pick", &a]);
     // PROD was deployed from release right after A came over.
-    git(&repo, &["tag", "deployed-prod"]);
+    git(repo, &["tag", "deployed-prod"]);
     commit(
-        &repo,
+        repo,
         "votes.txt",
         "show vote comments (release flavour)\n",
         "fix: 234567 show vote comments under the vote row",
     );
     // D: release only.
-    commit(&repo, "hotfix.txt", "hotfix\n", "fix: release only hotfix for login");
-    git(&repo, &["checkout", "-q", "main"]);
+    commit(repo, "hotfix.txt", "hotfix\n", "fix: release only hotfix for login");
+    git(repo, &["checkout", "-q", "main"]);
+}
 
+/// Every file under `dir`, with its path from `root`.
+fn read_tree(root: &Path, dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            read_tree(root, &path, files);
+        } else {
+            files.push((path.strip_prefix(root).unwrap().to_path_buf(), std::fs::read(&path).unwrap()));
+        }
+    }
+}
+
+/// Writes the demo's atlas.toml and reads it back.
+fn write_config(root: &Path) -> Config {
     let toml = format!(
         r#"
 db = "{db}"
@@ -103,16 +143,55 @@ name = "PROD"
 ref = "deployed-prod"
 "#,
         db = root.join("atlas.db").to_string_lossy().replace('\\', "/"),
-        repo = repo.to_string_lossy().replace('\\', "/"),
+        repo = root.join("repo").to_string_lossy().replace('\\', "/"),
     );
     // On disk too, for the Settings tab.
     std::fs::write(root.join("atlas.toml"), &toml).unwrap();
     let raw: RawConfig = toml::from_str(&toml).unwrap();
-    let cfg = config::from_raw(raw, &root.join("atlas.toml")).unwrap();
-    Fixture { root, repo, cfg }
+    config::from_raw(raw, &root.join("atlas.toml")).unwrap()
 }
 
-fn status_on(conn: &rusqlite::Connection, cfg: &Config, q: &str, branch: &str) -> Status {
+/// The demo repo, `.git` included, and the index of it. Together they take dozens of git processes, which is slow on
+/// Windows, so they are made once and every test gets a copy.
+static DEMO: LazyLock<Vec<(PathBuf, Vec<u8>)>> = LazyLock::new(|| {
+    let root = temp_dir("demo");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    build_demo(&repo);
+    let cfg = write_config(&root);
+    let mut conn = db::open(&cfg.db).unwrap();
+    index::index_repo(&mut conn, &cfg.repos[0], &cfg.since, false).unwrap();
+    conn.close().unwrap();
+    let mut files = Vec::new();
+    read_tree(&root, &root, &mut files);
+    let _ = std::fs::remove_dir_all(&root);
+    files
+});
+
+fn copy_demo(name: &str, with_index: bool) -> Fixture {
+    let root = temp_dir(name);
+    for (path, content) in DEMO.iter().filter(|(path, _)| with_index || path.starts_with("repo")) {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    let cfg = write_config(&root);
+    Fixture { repo: root.join("repo"), root, cfg }
+}
+
+/// The demo repo, not indexed yet: for tests that add to it, or that are about indexing.
+fn fixture(name: &str) -> Fixture {
+    copy_demo(name, false)
+}
+
+/// The demo repo as it is, already indexed.
+fn indexed(name: &str) -> (Fixture, Connection) {
+    let f = copy_demo(name, true);
+    let conn = db::open(&f.cfg.db).unwrap();
+    (f, conn)
+}
+
+fn status_on(conn: &Connection, cfg: &Config, q: &str, branch: &str) -> Status {
     let v = query::where_is(conn, cfg, q, Some("demo")).unwrap();
     let id = v[0]["id"].as_i64().unwrap();
     let pres = query::presence(conn, cfg, &[id]).unwrap();
@@ -176,9 +255,7 @@ fn environments_follow_their_ref() {
 
 #[test]
 fn port_plans_pick_missing_parts_and_skip_variant_only() {
-    let f = fixture("port");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("port");
     let excel = git(&f.repo, &["log", "-1", "--format=%H", "--grep=excel", "main"]);
     let p = query::port(&conn, &f.cfg, "excel", "release", None).unwrap();
     assert_eq!(p["commits"].as_array().unwrap().len(), 1);
@@ -200,9 +277,7 @@ fn port_plans_pick_missing_parts_and_skip_variant_only() {
 
 #[test]
 fn imported_work_item_titles_are_searchable() {
-    let f = fixture("titles");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, mut conn) = indexed("titles");
     let csv = f.root.join("items.csv");
     std::fs::write(&csv, "ID,Work Item Type,Title,State\n234567,Bug,Voting remarks disappear for proxies,Closed\n")
         .unwrap();
@@ -241,9 +316,7 @@ fn incremental_index_only_reads_new_commits() {
 
 #[test]
 fn search_finds_by_title_words_and_ids() {
-    let f = fixture("search");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("search");
     let hits = query::search(&conn, &f.cfg, "watermark pdf", None, 5).unwrap();
     assert_eq!(hits[0]["key"], "wi:123456");
     let hits = query::search(&conn, &f.cfg, "234567", None, 5).unwrap();
@@ -261,7 +334,6 @@ fn search_and_matrix_sort() {
             .iter()
             .enumerate()
     {
-        after_a_second();
         commit(r, &format!("q{i}.txt"), title, title);
     }
     let mut conn = db::open(&f.cfg.db).unwrap();
@@ -359,9 +431,7 @@ fn subject_normalisation() {
 #[test]
 fn titles_from_azure_devops_rest() {
     use std::io::{Read, Write};
-    let mut f = fixture("rest");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (mut f, mut conn) = indexed("rest");
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -420,14 +490,12 @@ fn sync_merges_do_not_glue_changes_together() {
     commit(r, "theme.txt", "dark mode\n", "feat: 345678 dark mode toggle");
     git(r, &["checkout", "-q", "main"]);
     git(r, &["merge", "-q", "--no-ff", "feat-f", "-m", "Merged PR 10: feat: 345678 dark mode toggle"]);
-    after_a_second();
     // Sync PR 21 brings main into release and lists every work item it carries.
     git(r, &["checkout", "-q", "-b", "sync-1", "release"]);
     git(r, &["merge", "-q", "--no-ff", "-X", "ours", "main", "-m", "Merge branch 'main' into sync-1"]);
     git(r, &["checkout", "-q", "release"]);
     let m21 = ["Merged PR 21: Update Release with the latest from main", "Related work items: #123456, #345678"];
     git(r, &["merge", "-q", "--no-ff", "sync-1", "-m", m21[0], "-m", m21[1]]);
-    after_a_second();
     // Sync PR 22, same subject, carries a fix made on the sync branch itself.
     git(r, &["checkout", "-q", "-b", "sync-2", "release"]);
     commit(r, "libs.txt", "no cycle\n", "refactor: break the circular dependency between the spa libraries");
@@ -608,10 +676,10 @@ fn port_takes_pr_merges_from_one_source_line() {
     let initial = git(r, &["rev-list", "--max-parents=0", "main"]);
     // The same fix reaches main and release through two different pull requests.
     git(r, &["checkout", "-q", "-b", "fix-a", "main"]);
-    let fix = commit(r, "vote.txt", "tidy\n", "fix: 456789 tidy vote list");
+    commit(r, "vote.txt", "tidy\n", "fix: 456789 tidy vote list");
+    let fix = head(r);
     git(r, &["checkout", "-q", "main"]);
     git(r, &["merge", "-q", "--no-ff", "fix-a", "-m", "Merged PR 11: fix: 456789 tidy vote list"]);
-    after_a_second();
     git(r, &["checkout", "-q", "-b", "fix-b", "release"]);
     git(r, &["cherry-pick", &fix]);
     git(r, &["checkout", "-q", "release"]);
@@ -640,7 +708,8 @@ fn port_adds_parts_the_pr_merge_does_not_bring() {
     git(r, &["checkout", "-q", "main"]);
     git(r, &["merge", "-q", "--no-ff", "fix-a", "-m", "Merged PR 11: fix: 456789 tidy vote list"]);
     // A follow-up for the same work item pushed straight onto main.
-    let follow = commit(r, "vote2.txt", "more\n", "fix: 456789 follow-up for empty vote lists");
+    commit(r, "vote2.txt", "more\n", "fix: 456789 follow-up for empty vote lists");
+    let follow = head(r);
     git(r, &["branch", "next", &initial]);
     f.cfg.repos[0].branches.push(regex::Regex::new("^next$").unwrap());
     let mut conn = db::open(&f.cfg.db).unwrap();
@@ -655,9 +724,9 @@ fn port_adds_parts_the_pr_merge_does_not_bring() {
 fn mixed_change_is_complete_on_base_line_without_its_auth_part() {
     let f = fixture("mixed");
     let r = &f.repo;
-    let func = commit(r, "notes.txt", "notes\n", "feat: 567890 meeting notes");
+    commit(r, "notes.txt", "notes\n", "feat: 567890 meeting notes");
+    let func = head(r);
     commit(r, "auth/msal.config.ts", "token refresh\nnotes scope\n", "feat: 567890 meeting notes scope");
-    after_a_second();
     git(r, &["checkout", "-q", "release"]);
     git(r, &["cherry-pick", &func]);
     git(r, &["checkout", "-q", "main"]);
