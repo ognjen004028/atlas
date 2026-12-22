@@ -2,6 +2,12 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.7.0] - 2026-12-22
+
+### Added
+- A soft light follows the pointer over the search results: on the card under it, and on the edges of the cards around
+  it. Touch screens and people who prefer reduced motion keep the plain hover.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
