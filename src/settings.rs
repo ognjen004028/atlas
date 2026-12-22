@@ -21,8 +21,9 @@ pub fn check(text: &str, path: &Path) -> Value {
         }
     };
     let repos: Vec<Value> = raw.repos.iter().map(repo_report).collect();
+    let on_close = raw.on_close.unwrap_or_default();
     let error = config::from_raw(raw, path).err().map(|e| json!({ "message": format!("{e:#}"), "line": null }));
-    json!({ "ok": error.is_none(), "error": error, "repos": repos })
+    json!({ "ok": error.is_none(), "error": error, "repos": repos, "on_close": on_close })
 }
 
 /// One repo of a draft: its refs and which pattern tracks each, twins and environments, and warnings for things that
@@ -118,10 +119,21 @@ pub enum Edit {
         repo: usize,
         index: usize,
     },
+    /// What closing the app's window does.
+    OnClose {
+        value: config::OnClose,
+    },
 }
 
 /// Applies `edit` to the draft and returns the new text. Comments, order and the rest of the layout are kept.
 pub fn apply(text: &str, edit: &Edit) -> Result<String> {
+    if let Edit::OnClose { value } = edit {
+        let value = match value {
+            config::OnClose::Tray => "tray",
+            config::OnClose::Quit => "quit",
+        };
+        return set_key(text, "on_close", value);
+    }
     let mut doc: DocumentMut = text.parse().context("fix the TOML error first")?;
     let repos = doc.get_mut("repo").and_then(Item::as_array_of_tables_mut).ok_or_else(|| anyhow!("no [[repo]]"))?;
     let repo_index = match edit {
@@ -131,6 +143,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
         | Edit::RemoveTwin { repo, .. }
         | Edit::AddEnvironment { repo, .. }
         | Edit::RemoveEnvironment { repo, .. } => *repo,
+        Edit::OnClose { .. } => unreachable!("handled above"),
     };
     let repo = repos.get_mut(repo_index).ok_or_else(|| anyhow!("there is no repo {repo_index}"))?;
     match edit {
@@ -175,6 +188,7 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
             }
             envs.remove(*index);
         }
+        Edit::OnClose { .. } => {}
     }
     Ok(place_new_tables(doc))
 }

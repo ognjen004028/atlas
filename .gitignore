@@ -5,3 +5,5 @@ atlas.toml
 *.db-wal
 *.db-shm
 /tests/local/
+# Schemas that tauri-build writes for editors.
+/gen/

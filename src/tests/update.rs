@@ -76,15 +76,15 @@ fn the_binary_is_found_flat_or_in_a_folder() {
     let flat = temp("flat");
     std::fs::write(flat.join("README.md"), "").unwrap();
     std::fs::write(flat.join(name), "bin").unwrap();
-    assert_eq!(update::find_binary(&flat), Some(flat.join(name)));
+    assert_eq!(update::find_binary(&flat, name), Some(flat.join(name)));
 
     let nested = temp("nested");
     std::fs::create_dir_all(nested.join("atlas-target")).unwrap();
     std::fs::write(nested.join("atlas-target").join("atlas.example.toml"), "").unwrap();
     std::fs::write(nested.join("atlas-target").join(name), "bin").unwrap();
-    assert_eq!(update::find_binary(&nested), Some(nested.join("atlas-target").join(name)));
+    assert_eq!(update::find_binary(&nested, name), Some(nested.join("atlas-target").join(name)));
 
-    assert_eq!(update::find_binary(&temp("empty")), None);
+    assert_eq!(update::find_binary(&temp("empty"), name), None);
 }
 
 #[test]

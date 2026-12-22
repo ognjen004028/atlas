@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Atlas</title>
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
 <body class="{{state}}">
@@ -107,6 +108,10 @@
           <datalist id="env-refs"></datalist>
           <button id="env-add">Add</button>
         </div>
+        <div class="app-only">
+          <h4 id="set-close-title">When the window closes</h4>
+          <select id="set-close" aria-labelledby="set-close-title"><option value="tray">Keep Atlas running next to the clock</option><option value="quit">Quit Atlas</option></select>
+        </div>
       </div>
       <div class="editor" title="atlas.toml">
         <div id="gutter" aria-hidden="true"></div>
@@ -122,6 +127,7 @@
       <div class="row">
         <input id="su-filter" type="search" placeholder="Filter, or paste a folder path" aria-label="Filter repositories, or paste a folder path" spellcheck="false">
         <button id="su-paste" hidden></button>
+        <button id="su-folder" class="app-only">Choose folder</button>
       </div>
       <div id="su-repos" class="choices lights" role="group" aria-labelledby="su-title"></div>
       <div class="su-foot">

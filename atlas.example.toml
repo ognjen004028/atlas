@@ -1,4 +1,4 @@
-# Every key atlas.toml takes. `atlas serve --open` writes one for you on the first start; to do it by hand, copy this to
+# Every key atlas.toml takes. Atlas writes one for you on the first start; to do it by hand, copy this to
 # ~/.atlas/atlas.toml (or atlas.toml in the folder you start atlas from) and fill in.
 # atlas.toml is in .gitignore: keep real paths, remote names and org URLs out of git.
 
@@ -8,9 +8,12 @@ since = "12 months ago"
 # Port for `atlas serve` (bound to 127.0.0.1 only).
 # port = 4377
 
-# While `atlas serve` runs, look for a newer release once a day and install it. It is used from the next start.
-# `atlas update` works either way.
+# While Atlas runs, look for a newer release once a day and install it. It is used from the next start, which the app
+# does by itself while its window is closed. `atlas update` works either way.
 # check_updates = true
+
+# What closing the window of the Windows app does: "tray" keeps Atlas running next to the clock, "quit" ends it.
+# on_close = "tray"
 
 # Where the index lives. Default: ~/.atlas/atlas.db
 # db = "~/.atlas/atlas.db"

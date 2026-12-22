@@ -14,7 +14,7 @@
   --sans: system-ui, "Segoe UI", sans-serif;
 }
 * { box-sizing: border-box; }
-[hidden] { display: none !important; }
+[hidden], body:not(.app) .app-only { display: none !important; }
 ::selection { background: rgba(166, 221, 185, .25); }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 var(--sans); caret-color: var(--text); }
 a { color: var(--text); text-underline-offset: 3px; text-decoration-color: var(--ring); }

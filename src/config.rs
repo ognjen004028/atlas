@@ -15,10 +15,22 @@ pub struct RawConfig {
     /// Template for the "Port" link: {repo} {key} {branch} {shas}
     pub porter_url: Option<String>,
     pub port: Option<u16>,
-    /// Look for a newer release once a day while `atlas serve` runs, and install it (default true).
+    /// Look for a newer release once a day while Atlas runs, and install it (default true).
     pub check_updates: Option<bool>,
+    /// What closing the window of the desktop app does (default "tray").
+    pub on_close: Option<OnClose>,
     #[serde(default, rename = "repo")]
     pub repos: Vec<RawRepo>,
+}
+
+/// What closing the window of the desktop app does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OnClose {
+    /// Atlas stays in the tray: it opens at once, and takes up new versions by itself.
+    #[default]
+    Tray,
+    Quit,
 }
 
 #[derive(Debug, Deserialize)]
@@ -72,6 +84,7 @@ pub struct Config {
     pub porter_url: Option<String>,
     pub port: u16,
     pub check_updates: bool,
+    pub on_close: OnClose,
     pub repos: Vec<RepoConfig>,
     /// Why there are no repos, when `load_or_setup` could not read any.
     pub problem: Option<Problem>,
@@ -305,6 +318,7 @@ fn build(raw: RawConfig) -> Result<Config> {
         porter_url: raw.porter_url.filter(|s| !s.is_empty()),
         port: raw.port.unwrap_or(4377),
         check_updates: raw.check_updates.unwrap_or(true),
+        on_close: raw.on_close.unwrap_or_default(),
         repos,
         problem: None,
     })
