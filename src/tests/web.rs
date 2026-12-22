@@ -1,8 +1,7 @@
 //! The web UI's HTTP layer, called in-process through the router: assets, every API route, and the job guard.
 
-use super::{Fixture, fixture};
+use super::{Fixture, indexed};
 use crate::web::{self, AppState, Job};
-use crate::{db, index};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -11,9 +10,7 @@ use std::sync::Arc;
 use tower::ServiceExt;
 
 fn app(name: &str) -> (Fixture, Arc<AppState>, Router) {
-    let f = fixture(name);
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed(name);
     let state = Arc::new(AppState::new(f.cfg.clone(), Some(f.root.join("atlas.toml")), conn));
     let router = web::router(state.clone());
     (f, state, router)

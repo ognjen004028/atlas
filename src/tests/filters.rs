@@ -1,8 +1,7 @@
 //! Search and Matrix filters: status on a branch or environment, dates, author, variant-only, work item fields.
 
-use super::fixture;
+use super::indexed;
 use crate::query::{self, Filter, Status};
-use crate::{db, index};
 use serde_json::Value;
 
 fn titles(v: &Value) -> Vec<String> {
@@ -49,9 +48,7 @@ fn filters_parse_and_reject_what_they_do_not_know() {
 
 #[test]
 fn search_and_matrix_narrow_to_what_passes() {
-    let f = fixture("filters");
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
+    let (f, conn) = indexed("filters");
     let search = |q: &str, flt: &Filter| query::search_filtered(&conn, &f.cfg, q, Some("demo"), 50, flt).unwrap();
 
     // No text and no filter: nothing, as before.

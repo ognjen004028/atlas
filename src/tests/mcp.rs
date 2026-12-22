@@ -1,16 +1,9 @@
 //! The MCP server one JSON-RPC line at a time: the protocol methods, every tool, and errors.
 
-use super::{Fixture, fixture};
-use crate::{db, index, mcp};
+use super::{Fixture, indexed};
+use crate::mcp;
 use rusqlite::Connection;
 use serde_json::{Value, json};
-
-fn indexed(name: &str) -> (Fixture, Connection) {
-    let f = fixture(name);
-    let mut conn = db::open(&f.cfg.db).unwrap();
-    index::index_repo(&mut conn, &f.cfg.repos[0], &f.cfg.since, false).unwrap();
-    (f, conn)
-}
 
 fn rpc(f: &Fixture, conn: &Connection, msg: Value) -> Value {
     let reply = mcp::handle(&f.cfg, conn, &msg.to_string()).unwrap().expect("a reply");
