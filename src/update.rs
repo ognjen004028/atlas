@@ -1,5 +1,5 @@
-//! `atlas update`: the latest GitHub release for this platform, checked against its .sha256 and put in place of the
-//! running binary. Uses curl and tar, which Windows 10+, macOS and Linux ship.
+//! `atlas update`, and the updates `atlas serve` installs by itself: the latest GitHub release for this platform,
+//! checked against its .sha256 and put in place of the running binary. Then how a running process moves on to it. Uses curl and tar, which Windows 10+, macOS and Linux ship.
 
 use crate::config;
 use anyhow::{Context, Result, anyhow, bail};
@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 const REPO: &str = "ognjen004028/atlas";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -33,6 +35,91 @@ pub fn asset() -> Option<&'static str> {
         Some("atlas-aarch64-apple-darwin.tar.gz")
     } else {
         None
+    }
+}
+
+/// This process's binary as it was when the process started: where it is, and the size and time that tell whether
+/// another one has taken its place since.
+static STARTED: OnceLock<(PathBuf, Option<Stamp>)> = OnceLock::new();
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.len(), m.modified().ok()?))
+}
+
+/// Call first thing: once an update has moved the binary aside, Linux gives that new name for the running process.
+pub fn remember_exe() -> Result<&'static Path> {
+    if STARTED.get().is_none() {
+        let exe = std::env::current_exe()?;
+        let stamp = stamp(&exe);
+        let _ = STARTED.set((exe, stamp));
+    }
+    Ok(&STARTED.get().expect("just set").0)
+}
+
+/// Whether another binary has taken the place of the one this process runs. Not while an update is swapping them.
+pub fn replaced() -> bool {
+    STARTED.get().is_some_and(|(exe, then)| then.is_some() && stamp(exe).is_some_and(|now| Some(now) != *then))
+}
+
+/// Whether `exe` sits in a cargo target folder, which cargo tags as a cache. Updates leave those builds alone.
+pub fn is_cargo_build(exe: &Path) -> bool {
+    exe.ancestors().skip(1).any(|d| d.join("CACHEDIR.TAG").exists())
+}
+
+/// Whether the background check installs a newer release it found: only when updates are on, there is a build for this
+/// platform, that release is not in place already, and the binary is not somebody's own build.
+pub fn should_install(version: &str, check_updates: bool, installed: Option<&str>, exe: &Path) -> bool {
+    check_updates && asset().is_some() && installed != Some(version) && !is_cargo_build(exe)
+}
+
+/// Keeps Windows from opening a console window for a command-line program.
+pub fn no_window(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
+/// The version an atlas binary says it is.
+pub fn version_of(exe: &Path) -> Result<String> {
+    let out = no_window(Command::new(exe).arg("--version"))
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("starting {}", exe.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.trim().strip_prefix("atlas ") {
+        Some(v) if out.status.success() => Ok(v.to_string()),
+        _ => bail!("{} does not run as atlas", exe.display()),
+    }
+}
+
+/// Fails unless the binary at `exe` runs here and is the version it should be.
+pub fn check_version(exe: &Path, want: &str) -> Result<()> {
+    let got = version_of(exe)?;
+    if got != want {
+        bail!("the download is atlas {got}, not {want}: nothing was replaced");
+    }
+    Ok(())
+}
+
+/// Runs the binary now in place with `args` instead of this process, in the same terminal. Returns only on failure.
+pub fn start_over(args: &[String]) -> Result<()> {
+    let mut c = Command::new(remember_exe()?);
+    c.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(c.exec()).context("starting the new version")
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows cannot swap the program of a process: wait for the new one, which has the same console.
+        let status = c.status().context("starting the new version")?;
+        std::process::exit(status.code().unwrap_or(1))
     }
 }
 
@@ -64,12 +151,7 @@ fn curl(args: &[&str], max_secs: u32) -> Result<Vec<u8>> {
     c.args(["--silent", "--show-error", "--fail", "--location", "--user-agent", "atlas-update", "--max-time"])
         .arg(max_secs.to_string())
         .args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000);
-    }
-    let out = c.stdin(Stdio::null()).output().context("starting curl, which updating needs")?;
+    let out = no_window(&mut c).stdin(Stdio::null()).output().context("starting curl, which updating needs")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -118,11 +200,11 @@ pub fn check(max_age: i64) -> Result<Option<Release>> {
     Ok(is_newer(&release.version, CURRENT).then_some(release))
 }
 
-/// Downloads `rel` for this platform, checks it against its .sha256 and puts it in place of the running binary,
+/// Downloads `rel` for this platform, checks it against its .sha256, checks that it runs, and puts it in place of the running binary,
 /// which it returns the path of. `progress` hears each step.
 pub fn install(rel: &Release, mut progress: impl FnMut(&str)) -> Result<PathBuf> {
     let asset = asset().ok_or_else(|| anyhow!("no prebuilt atlas for this platform: build it from source"))?;
-    let exe = std::env::current_exe()?;
+    let exe = remember_exe()?.to_path_buf();
     // Replace the file itself where the binary is reached through a link.
     #[cfg(unix)]
     let exe = exe.canonicalize()?;
@@ -142,6 +224,7 @@ pub fn install(rel: &Release, mut progress: impl FnMut(&str)) -> Result<PathBuf>
         std::fs::create_dir_all(&out)?;
         unpack(&archive, &out)?;
         let bin = find_binary(&out).ok_or_else(|| anyhow!("{asset} has no atlas binary"))?;
+        check_version(&bin, &rel.version)?;
         progress(&format!("replacing {}", exe.display()));
         replace(&exe, &bin)
     })();
@@ -166,7 +249,7 @@ fn unpack(archive: &Path, dir: &Path) -> Result<()> {
         Some(root) if cfg!(windows) => PathBuf::from(root).join("System32").join("tar.exe"),
         _ => PathBuf::from("tar"),
     };
-    let out = Command::new(tar)
+    let out = no_window(&mut Command::new(tar))
         .arg("-xf")
         .arg(archive)
         .arg("-C")

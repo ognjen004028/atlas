@@ -31,6 +31,31 @@ fn the_checksum_must_match() {
 }
 
 #[test]
+fn a_download_that_is_not_the_expected_atlas_is_refused() {
+    // Any program will do: it runs, but it is not atlas.
+    let git = if cfg!(windows) { "git.exe" } else { "git" };
+    let err = update::check_version(std::path::Path::new(git), "0.8.0").unwrap_err().to_string();
+    assert!(err.contains("does not run as atlas"), "{err}");
+    let dir = temp("broken");
+    let broken = dir.join(if cfg!(windows) { "atlas.exe" } else { "atlas" });
+    std::fs::write(&broken, "not a program").unwrap();
+    assert!(update::check_version(&broken, "0.8.0").is_err());
+}
+
+#[test]
+fn updates_install_by_themselves_only_where_they_should() {
+    let dir = temp("auto");
+    let exe = dir.join("bin").join("atlas.exe");
+    let go = |on, installed| update::should_install("0.9.0", on, installed, &exe);
+    assert_eq!(go(true, None), update::asset().is_some());
+    assert_eq!(go(true, Some("0.8.0")), update::asset().is_some(), "an even newer release came out");
+    assert!(!go(true, Some("0.9.0")), "in place already: never the same one again at every check");
+    assert!(!go(false, None), "check_updates = false");
+    std::fs::write(dir.join("CACHEDIR.TAG"), "").unwrap();
+    assert!(!go(true, None), "a build in a cargo target folder is the developer's own");
+}
+
+#[test]
 fn every_released_platform_has_an_asset() {
     if cfg!(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))) {
         let a = update::asset().expect("an asset for this platform");

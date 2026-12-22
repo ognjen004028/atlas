@@ -74,11 +74,14 @@ see what you have installed and whether a newer release is out.
 atlas update
 ```
 
-downloads the latest release for your platform, checks it against its `.sha256` and puts it in place of the binary you
-ran, wherever that is. It works while `atlas serve` or an agent's `atlas mcp` is running: they keep the old version
-until they restart. While `atlas serve` runs it looks for a newer release once a day and offers it next to the version in
-the header, with the release notes and an *Update* button. `check_updates = false` in `atlas.toml` turns that check off; `atlas update`
-works either way.
+downloads the latest release for your platform, checks it against its `.sha256`, checks that it runs, and puts it in
+place of the binary you ran, wherever that is.
+
+You rarely need to: while `atlas serve` runs, it looks for a newer release once a day and installs it by itself. The
+header then says the new version is ready, with its release notes and *Restart now*; otherwise it is used the next time
+Atlas starts. An agent's `atlas mcp` switches to the new version on its next request, in the same session. Builds in a
+cargo `target` folder are never replaced on their own. `check_updates = false` in `atlas.toml` turns all of this off;
+`atlas update` works either way.
 
 ## Use
 

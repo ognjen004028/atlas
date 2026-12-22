@@ -84,7 +84,14 @@ mark { background: var(--oak-bg); color: inherit; text-decoration: underline; te
 .drop { position: absolute; top: calc(100% + 8px); right: 20px; z-index: 5; width: min(560px, calc(100% - 40px)); background: var(--ctl); border-radius: var(--r-box); padding: 12px 16px; box-shadow: 0 12px 32px rgba(0, 0, 0, .45); }
 #update-msg { margin: 0 0 8px; }
 #update.err #update-msg { color: var(--err); }
-#update-notes { font: 12px/1.6 var(--mono); white-space: pre-wrap; margin: 0 0 12px; max-height: 280px; overflow: auto; color: var(--dim); }
+#update-notes { font-size: 13px; margin: 0 0 12px; max-height: 320px; overflow: auto; color: var(--dim); overflow-wrap: anywhere; }
+#update-notes h4 { margin: 12px 0 4px; font-size: 13px; font-weight: 600; color: var(--text); }
+#update-notes > :first-child { margin-top: 0; }
+#update-notes p { margin: 0 0 8px; }
+#update-notes ul, #update-notes ol { margin: 0 0 8px; padding-left: 18px; }
+#update-notes li { margin: 4px 0; text-wrap: pretty; }
+#update-notes code { color: var(--text); background: var(--panel); border-radius: 3px; padding: 1px 4px; overflow-wrap: anywhere; }
+#update-notes pre { margin: 0 0 8px; padding: 8px 10px; background: var(--panel); border-radius: var(--r-ctl); font: 12px/1.6 var(--mono); white-space: pre-wrap; }
 #update-notes:empty { display: none; }
 .drop-actions { display: flex; gap: 8px; }
 

@@ -185,6 +185,25 @@ async fn import_adds_titles_and_respects_running_jobs() {
 }
 
 #[tokio::test]
+async fn restart_never_cuts_a_job_short() {
+    let (_f, state, app) = app("web-restart");
+    assert!(state.job.lock().unwrap().start("enrich", "describing"));
+    let r = send(&app, "POST", "/api/restart", "").await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.json()["error"].as_str().unwrap().contains("a job is running (enrich)"), "{}", r.text());
+    state.job.lock().unwrap().finish(Ok("done".into()));
+
+    state.update.lock().unwrap().running = true;
+    assert_eq!(send(&app, "POST", "/api/restart", "").await.status, StatusCode::BAD_REQUEST);
+    state.update.lock().unwrap().running = false;
+
+    let r = send(&app, "POST", "/api/restart", "").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(5), state.restart.notified()).await;
+    assert!(ended.is_ok(), "serve is told to end");
+}
+
+#[tokio::test]
 async fn only_the_atlas_page_may_use_the_api() {
     let (_f, _s, app) = app("web-guard");
     let req = |method: &str, headers: &[(&str, &str)]| {

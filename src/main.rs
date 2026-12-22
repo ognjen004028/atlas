@@ -47,8 +47,8 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
-    if let Ok(exe) = std::env::current_exe() {
-        update::clean_up(&exe);
+    if let Ok(exe) = update::remember_exe() {
+        update::clean_up(exe);
     }
     if cmd == "--version" || cmd == "-V" {
         println!("atlas {}", update::CURRENT);
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
         println!("updating atlas {} to {}", update::CURRENT, rel.version);
         let path = update::install(&rel, |step| println!("  {step}"))?;
         println!(
-            "atlas {} is at {}. Running atlas serve and mcp processes keep the old version until they restart.\n\n{}",
+            "atlas {} is at {}. Open agents switch to it on their next request; a running atlas serve offers a restart.\n\n{}",
             rel.version,
             path.display(),
             rel.notes
@@ -114,7 +114,14 @@ fn main() -> Result<()> {
             let open = rest.iter().any(|a| a == "--open");
             let conn = db::open(&cfg.db)?;
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()?;
-            rt.block_on(web::serve(cfg, cfg_path, conn, open))?;
+            let end = rt.block_on(web::serve(cfg, cfg_path, conn, open))?;
+            // Do not wait for what still runs in the background, such as a download.
+            rt.shutdown_background();
+            if end == web::End::Restart {
+                // The page is open already and comes back by itself.
+                let again: Vec<String> = std::env::args().skip(1).filter(|a| a != "--open").collect();
+                update::start_over(&again)?;
+            }
         }
         "mcp" => {
             let conn = db::open(&cfg.db)?;
