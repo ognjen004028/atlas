@@ -155,7 +155,7 @@ function wiLine(w) {
 function card(c) {
   const ids = [...c.work_items.map((w) => '#' + w.id), ...c.prs.map((p) => 'PR ' + p.id)];
   const meta = [esc(c.repo), ...(ids.length ? ids : [keyLabel(c.key)]).map((x) => `<span class="mono">${hl(x)}</span>`), date(c.last_time), plural(c.file_count, 'file', 'files')];
-  return `<div class="card" data-id="${c.id}">
+  return `<div class="card lit" data-id="${c.id}">
     <div class="card-head"><h3>${hl(c.title)}${badge(c)}</h3><span class="say">${esc(sayWhere(c.presence))}</span></div>
     <div class="meta">${meta.map((m) => `<span>${m}</span>`).join('')}</div>
     ${c.work_items.map(wiLine).join('')}
@@ -433,12 +433,14 @@ $('#results').addEventListener('click', (e) => {
   if (c) openChange(c.dataset.id);
 });
 
-// The light under the pointer (style.css draws it): every card gets the pointer's place in its own box, once a frame at
-// most. Scrolling moves the cards under a still pointer, so that counts as a move too.
-const light = { x: -999, y: -999, frame: 0 };
+// The light under the pointer (style.css draws it): in the .lights box the pointer is over, every .lit card gets the
+// pointer's place in its own box, once a frame at most. Scrolling moves the cards under a still pointer, so that counts
+// as a move too.
+const light = { x: -999, y: -999, frame: 0, box: null };
 function moveLight() {
   light.frame = 0;
-  const cards = [...document.querySelectorAll('#results .card')];
+  if (!light.box) return;
+  const cards = [...light.box.querySelectorAll('.lit')];
   const boxes = cards.map((c) => c.getBoundingClientRect());
   cards.forEach((c, i) => {
     c.style.setProperty('--x', `${light.x - boxes[i].left}px`);
@@ -446,11 +448,11 @@ function moveLight() {
   });
 }
 const queueLight = () => (light.frame ||= requestAnimationFrame(moveLight));
-$('#results').addEventListener('pointermove', (e) => {
-  light.x = e.clientX;
-  light.y = e.clientY;
-  queueLight();
-});
+for (const box of document.querySelectorAll('.lights'))
+  box.addEventListener('pointermove', (e) => {
+    Object.assign(light, { x: e.clientX, y: e.clientY, box });
+    queueLight();
+  });
 window.addEventListener('scroll', queueLight, { passive: true });
 
 // --- detail ---
@@ -808,7 +810,7 @@ document.addEventListener('keydown', (e) => {
     if (!$('#detail').hidden) return ($('#detail').hidden = true);
     return;
   }
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.ctrlKey || e.metaKey || e.altKey || document.body.classList.contains('setup')) return;
   const inSearch = e.target === $('#q') || e.target === $('#mq');
   if (typing(e.target) && !(inSearch && e.key === 'ArrowDown')) return;
   if (e.key === '/') {
@@ -968,7 +970,7 @@ function setCheck(c) {
 function renderVisual() {
   const g = set.good;
   if (!g || !g.repos.length) return;
-  $('#set-repo-row').hidden = g.repos.length < 2;
+  $('#set-repo').hidden = g.repos.length < 2;
   $('#set-repo').innerHTML = g.repos.map((r, i) => `<option value="${i}">${esc(r.name)}</option>`).join('');
   $('#set-repo').value = set.repo;
   const r = g.repos[set.repo];
@@ -1113,12 +1115,17 @@ window.addEventListener('beforeunload', (e) => {
   if (set.loaded && ed.value !== set.base) e.preventDefault();
 });
 
-loadRepos()
-  .then(loadFacets)
-  .then(readHash)
-  .then(pollJob);
-// After a save that moved Atlas to another port, come back to Settings.
-if (location.hash === '#settings') {
-  history.replaceState(null, '', '/');
-  document.querySelector('nav button[data-tab=settings]').click();
-}
+// Once every script is there. The server says on <body> when there is no config yet, or one that does not load.
+document.addEventListener('DOMContentLoaded', () => {
+  const state = document.body.classList;
+  if (state.contains('setup')) return openSetup(false);
+  loadRepos()
+    .then(loadFacets)
+    .then(readHash)
+    .then(pollJob);
+  // After a save that moved Atlas to another port, come back to Settings.
+  if (location.hash === '#settings' || state.contains('broken')) {
+    history.replaceState(null, '', '/');
+    showTab('settings');
+  }
+});

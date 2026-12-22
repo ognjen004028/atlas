@@ -140,8 +140,20 @@ pub struct IndexStats {
 }
 
 pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: bool) -> Result<IndexStats> {
+    index_repo_with(conn, repo, since, fetch, |_| {})
+}
+
+/// `index_repo`, saying what it is at. A first index of a large repo takes a while.
+pub fn index_repo_with(
+    conn: &mut Connection,
+    repo: &RepoConfig,
+    since: &str,
+    fetch: bool,
+    mut at: impl FnMut(&str),
+) -> Result<IndexStats> {
     let mut stats = IndexStats::default();
     if fetch {
+        at("fetching");
         git::fetch(&repo.path)?;
     }
     conn.execute(
@@ -194,6 +206,7 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
             continue;
         }
         stats.branches_changed += 1;
+        at(&format!("reading {name}"));
         let reachable = git::rev_list(&repo.path, tip, since)?;
         let fp: HashSet<String> = git::rev_list_first_parent(&repo.path, tip, since)?.into_iter().collect();
         let tx = conn.transaction()?;
@@ -216,7 +229,8 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
     };
     let new: Vec<String> = all_shas.into_iter().filter(|s| !known.contains(s)).collect();
     stats.new_commits = new.len();
-    for chunk in new.chunks(2000) {
+    for (i, chunk) in new.chunks(2000).enumerate() {
+        at(&format!("reading commits, {} of {}", i * 2000, new.len()));
         let metas = git::log_meta(&repo.path, chunk)?;
         let pids: HashMap<String, String> = git::patch_ids(&repo.path, chunk)?.into_iter().collect();
         let tx = conn.transaction()?;
@@ -244,6 +258,9 @@ pub fn index_repo(conn: &mut Connection, repo: &RepoConfig, since: &str, fetch: 
             }
         }
         tx.commit()?;
+    }
+    if !new.is_empty() {
+        at("matching commits across branches");
     }
     fill_merge_ranges(conn, repo, repo_id)?;
 

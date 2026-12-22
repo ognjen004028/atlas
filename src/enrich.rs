@@ -9,6 +9,8 @@ use serde_json::json;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const BATCH: usize = 20;
 
@@ -35,6 +37,23 @@ pub fn claude_bin(cfg: &Config) -> Option<PathBuf> {
     }
     found.sort();
     found.pop().map(|(_, p)| p)
+}
+
+/// Whether there is a Claude CLI, for a page that asks every second: looked up again after a minute at most.
+pub fn has_claude(cfg: &Config) -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if cfg.claude_bin.is_some() {
+        return true;
+    }
+    let mut last = LAST.lock().unwrap();
+    match *last {
+        Some((at, there)) if at.elapsed() < Duration::from_secs(60) => there,
+        _ => {
+            let there = claude_bin(cfg).is_some();
+            *last = Some((Instant::now(), there));
+            there
+        }
+    }
 }
 
 fn which(name: &str) -> bool {

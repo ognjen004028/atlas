@@ -6,13 +6,14 @@
 <title>Atlas</title>
 <link rel="stylesheet" href="/assets/style.css">
 </head>
-<body>
+<body class="{{state}}">
 <header>
   <div class="brand">
     <span class="name">Atlas</span>
     <a class="ver" href="https://github.com/ognjen004028/atlas/releases/tag/v{{version}}" target="_blank" title="Release notes for this version">{{version}}</a>
     <button id="update-open" class="link" aria-expanded="false" aria-controls="update" hidden></button>
   </div>
+  <ol id="setup-steps" aria-label="Setup steps"><li>Repositories</li><li>Branches</li><li>First index</li></ol>
   <nav>
     <button data-tab="search" class="on">Search</button>
     <button data-tab="matrix">Matrix</button>
@@ -47,7 +48,7 @@
     <input id="q" type="search" placeholder="What does it do? Try watermark on pdf, 123456 or PR 4021" autofocus>
     <div class="filters" id="filters-search"></div>
     <p id="search-count" class="hint count" hidden></p>
-    <div id="results"></div>
+    <div id="results" class="lights"></div>
   </section>
 
   <section id="tab-matrix" hidden>
@@ -81,7 +82,7 @@
     <div id="set-msg" hidden></div>
     <div class="set-grid">
       <div id="set-visual">
-        <div class="row" id="set-repo-row" hidden><select id="set-repo" title="Repository"></select></div>
+        <div class="row"><select id="set-repo" title="Repository" hidden></select><button id="set-add" title="Find another repository on this computer and pick its branches">Add repository</button></div>
         <h4>Tracked branches</h4>
         <div id="set-patterns"></div>
         <h4>Branches in git</h4>
@@ -113,6 +114,69 @@
       </div>
     </div>
   </section>
+
+  <section id="setup" hidden>
+    <div id="su-1">
+      <h2 id="su-title" tabindex="-1">Which repositories should Atlas read?</h2>
+      <p id="su-lead" class="hint" role="status"></p>
+      <div class="row">
+        <input id="su-filter" type="search" placeholder="Filter, or paste a folder path" aria-label="Filter repositories, or paste a folder path" spellcheck="false">
+        <button id="su-paste" hidden></button>
+      </div>
+      <div id="su-repos" class="choices lights" role="group" aria-labelledby="su-title"></div>
+      <div class="su-foot">
+        <button id="su-cancel" hidden>Cancel</button><span class="su-say" role="status"></span>
+        <button id="su-next" class="primary">Choose branches</button>
+      </div>
+    </div>
+
+    <div id="su-2" hidden>
+      <h2 id="su-2-title" tabindex="-1">Which branches should every change be checked against?</h2>
+      <p class="hint">Usually main and the releases you still support.</p>
+      <div id="su-tabs" class="su-tabs" role="group" aria-label="Repository"></div>
+      <div class="row" id="su-branch-row"><input id="su-branch-filter" type="search" placeholder="Filter, for example release" aria-label="Filter branches" spellcheck="false"></div>
+      <div id="su-branches" class="choices tight lights" role="group" aria-labelledby="su-2-title"></div>
+      <button id="su-more" class="link" hidden></button>
+      <div class="su-options">
+        <label><input id="su-follow" type="checkbox"> Track new release branches when they appear</label>
+        <label id="su-history">Read the last <select id="su-since"><option value="6 months ago">6 months</option><option value="12 months ago" selected>12 months</option><option value="24 months ago">24 months</option></select></label>
+      </div>
+      <div id="su-preview">
+        <p class="hint">A search result will look like this</p>
+        <div class="card-head"><h3>Watermark on exported PDFs</h3><span class="say" id="su-preview-say"></span></div>
+        <div id="su-preview-names"></div>
+      </div>
+      <div class="su-foot">
+        <button id="su-back">Back</button><span class="su-say" role="status"></span>
+        <button id="su-start" class="primary">Start indexing</button>
+      </div>
+    </div>
+
+    <div id="su-3" hidden>
+      <h2 tabindex="-1">Atlas is reading your history</h2>
+      <p id="su-3-lead" class="hint"></p>
+      <ul id="su-log" aria-label="Progress"></ul>
+      <h3>While you wait, all optional</h3>
+      <div class="choices lights">
+        <div class="choice lit" id="su-x-links"><span class="grow"><b>Links to commits, pull requests and work items</b><span class="sub"></span></span><span class="state"></span></div>
+        <div class="choice lit" id="su-x-claude"><span class="grow"><b>Let Claude Code ask Atlas</b><span class="sub"></span></span><span class="state"></span><button>Connect</button></div>
+        <div class="choice lit" id="su-x-describe"><span class="grow"><b>Better search by meaning</b><span class="sub"></span></span><span class="state"></span><button>Describe</button></div>
+        <div class="choice lit" id="su-x-env"><span class="grow"><b>What is live where</b><span class="sub">Name an environment and the branch or tag deployed there</span>
+          <ul id="su-env-list"></ul>
+          <form id="su-env" class="row" hidden>
+            <select id="su-env-repo" aria-label="Repository"></select>
+            <input id="su-env-name" placeholder="Name, for example PROD" aria-label="Environment name" size="20" required>
+            <input id="su-env-ref" placeholder="Branch, tag or commit" aria-label="Branch, tag or commit deployed there" list="su-env-refs" required>
+            <datalist id="su-env-refs"></datalist>
+            <button>Add</button>
+          </form></span><button id="su-env-open">Add environment</button></div>
+      </div>
+      <div class="su-foot">
+        <span class="su-say" role="status"></span><button id="su-retry" hidden>Try again</button>
+        <button id="su-open" class="primary" disabled>Open Atlas</button>
+      </div>
+    </div>
+  </section>
 </main>
 
 <aside id="detail" hidden>
@@ -123,5 +187,6 @@
 <datalist id="authors"></datalist>
 <script src="/assets/notes.js"></script>
 <script src="/assets/app.js"></script>
+<script src="/assets/setup.js"></script>
 </body>
 </html>

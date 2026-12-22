@@ -17,6 +17,7 @@ mod enrich;
 mod filters;
 mod mcp;
 mod settings;
+mod setup;
 mod update;
 mod web;
 

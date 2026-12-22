@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn git(repo: &Path) -> Command {
@@ -16,7 +16,10 @@ fn git(repo: &Path) -> Command {
 }
 
 fn run(mut c: Command) -> Result<String> {
-    let out = c.stderr(Stdio::piped()).stdout(Stdio::piped()).output().context("running git")?;
+    let out = c.stderr(Stdio::piped()).stdout(Stdio::piped()).output().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => anyhow!("git was not found: install it, and make sure it is on the PATH"),
+        _ => anyhow::Error::from(e).context("running git"),
+    })?;
     if !out.status.success() {
         bail!("git failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -81,6 +84,38 @@ pub fn list_refs_dated(repo: &Path) -> Result<Vec<(String, i64)>> {
             (symref.is_empty() && !name.ends_with("/HEAD")).then(|| (name.to_string(), time.parse().unwrap_or(0)))
         })
         .collect())
+}
+
+/// The folder of the repository `path` is in. A bare repository is its own.
+pub fn toplevel(path: &Path) -> Result<PathBuf> {
+    let ask = |what: &str| {
+        let mut c = git(path);
+        c.args(["rev-parse", what]);
+        // Git answers with forward slashes everywhere; collecting the parts gives this system's own.
+        run(c).map(|s| Path::new(s.trim_end_matches(['\r', '\n'])).components().collect::<PathBuf>())
+    };
+    ask("--show-toplevel").or_else(|e| if path.join("HEAD").is_file() { ask("--absolute-git-dir") } else { Err(e) })
+}
+
+/// (name, URL) of every remote, in the order of the config.
+pub fn remotes(repo: &Path) -> Vec<(String, String)> {
+    let mut c = git(repo);
+    c.args(["config", "--get-regexp", r"^remote\..*\.url$"]);
+    // No remote at all is an error to git.
+    let out = run(c).unwrap_or_default();
+    out.lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter_map(|(key, url)| {
+            Some((key.strip_prefix("remote.")?.strip_suffix(".url")?.to_string(), url.to_string()))
+        })
+        .collect()
+}
+
+/// The branch a remote calls its main one, as `origin/main`, when a clone or `git remote set-head` recorded it.
+pub fn remote_head(repo: &Path, remote: &str) -> Option<String> {
+    let mut c = git(repo);
+    c.args(["symbolic-ref", "--quiet", "--short", &format!("refs/remotes/{remote}/HEAD")]);
+    run(c).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 /// Commits only on `a` and only on `b`.

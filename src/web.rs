@@ -1,6 +1,6 @@
 use crate::config::{self, Config};
-use crate::{db, enrich, index, query, settings, update, workitems};
-use anyhow::{Result, anyhow};
+use crate::{db, discover, enrich, index, query, settings, setup, update, workitems};
+use anyhow::{Context, Result, anyhow};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
@@ -107,6 +107,11 @@ impl Job {
         true
     }
 
+    /// What the current step is at: shown as the job's message, but not logged.
+    pub fn show(&mut self, message: &str) {
+        self.message = message.into();
+    }
+
     /// The job's next step: shown as its message and logged.
     pub fn step(&mut self, message: &str) {
         self.message = message.into();
@@ -174,7 +179,9 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
     let state = Arc::new(AppState::new(cfg, Some(cfg_path), conn));
     let app = router(state.clone());
     // Pick up branches that moved since the last run, without fetching.
-    spawn_index(state.clone(), false);
+    if state.cfg().problem.is_none() {
+        spawn_index(state.clone(), false);
+    }
     spawn_update_check(state.clone());
     let mut port = state.cfg().port;
     let mut first = true;
@@ -215,7 +222,7 @@ pub async fn serve(cfg: Config, cfg_path: PathBuf, conn: Connection, open: bool)
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(|| async { index_page() }))
+        .route("/", get(|State(s): S| async move { index_page(s.cfg().problem) }))
         .route("/assets/{*path}", get(|Path(p): Path<String>| async move { asset(&p) }))
         .route("/api/repos", get(repos))
         .route("/api/search", get(search))
@@ -234,6 +241,11 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/settings/check", post(settings_check))
         .route("/api/settings/edit", post(settings_edit))
         .route("/api/settings/relation", post(settings_relation))
+        // POST throughout, reads included: only the Atlas page may have the disk searched.
+        .route("/api/setup/find", post(setup_find))
+        .route("/api/setup/inspect", post(setup_inspect))
+        .route("/api/setup/draft", post(setup_draft))
+        .route("/api/setup/claude", post(setup_claude))
         .layer(middleware::from_fn(local_only))
         .with_state(state)
 }
@@ -281,10 +293,17 @@ fn open_browser(url: &str) -> std::io::Result<()> {
     }
 }
 
-/// The page, with the running version filled in so the header shows it before any request.
-fn index_page() -> Response {
+/// The page, with the running version filled in so the header shows it before any request, and the class that opens it
+/// on setup or on a config that does not load.
+fn index_page(problem: Option<config::Problem>) -> Response {
     let Some(f) = Assets::get("index.html") else { return StatusCode::NOT_FOUND.into_response() };
     let html = String::from_utf8_lossy(&f.data).replace("{{version}}", update::CURRENT);
+    let state = match problem {
+        Some(config::Problem::Missing) => "setup",
+        Some(config::Problem::Broken) => "broken",
+        None => "",
+    };
+    let html = html.replace("{{state}}", state);
     ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], html).into_response()
 }
 
@@ -447,8 +466,9 @@ async fn status(State(s): S) -> ApiResult {
     let upd = s.update.lock().unwrap().clone();
     Ok(Json(json!({
         "job": job,
+        "setup": s.cfg().problem,
         "enrich_pending": pending,
-        "claude": enrich::claude_bin(&s.cfg()).is_some(),
+        "claude": enrich::has_claude(&s.cfg()),
         "version": update::CURRENT,
         "update": upd,
     })))
@@ -601,12 +621,23 @@ fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
     tokio::task::spawn_blocking(move || {
         let cfg = st.cfg();
         let mut msgs = Vec::new();
+        let mut failed = Vec::new();
         let result: Result<()> = (|| {
             let mut conn = db::open(&cfg.db)?;
             for repo in &cfg.repos {
                 let step = if fetch { "fetching and indexing" } else { "indexing" };
                 st.job.lock().unwrap().step(&format!("{step} {}", repo.name));
-                let s = index::index_repo(&mut conn, repo, &cfg.since, fetch)?;
+                let at = |m: &str| st.job.lock().unwrap().show(&format!("{}: {m}", repo.name));
+                let s = match index::index_repo_with(&mut conn, repo, &cfg.since, fetch, at) {
+                    Ok(s) => s,
+                    // One repo that cannot be read or fetched does not keep the others from being indexed.
+                    Err(e) => {
+                        let line = format!("{}: {e:#}", repo.name);
+                        st.job.lock().unwrap().note("index", "error", &line);
+                        failed.push(line);
+                        continue;
+                    }
+                };
                 let line = format!(
                     "{}: {} branches ({} moved), {} new commits, {} changes",
                     repo.name, s.branches, s.branches_changed, s.new_commits, s.changes
@@ -632,6 +663,7 @@ fn spawn_index(st: Arc<AppState>, fetch: bool) -> bool {
             Ok(())
         })();
         st.job.lock().unwrap().finish(match result {
+            Ok(()) if !failed.is_empty() => Err(format!("index failed: {}", failed.join("; "))),
             Ok(()) => Ok(msgs.join("; ")),
             Err(e) => Err(format!("index failed: {e:#}")),
         });
@@ -645,11 +677,19 @@ fn cfg_path(s: &AppState) -> Result<PathBuf, ApiError> {
     s.cfg_path.clone().ok_or_else(|| anyhow!("this server was started without an atlas.toml to edit").into())
 }
 
+/// The config file's text; none when there is no file yet.
+fn read_config(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// The config file as it is on disk, checked.
 async fn settings_get(State(s): S) -> ApiResult {
     let path = cfg_path(&s)?;
     let v = tokio::task::spawn_blocking(move || -> Result<Value> {
-        let text = std::fs::read_to_string(&path)?;
+        let text = read_config(&path)?;
         let check = settings::check(&text, &path);
         Ok(json!({ "path": path.to_string_lossy(), "text": text, "check": check }))
     })
@@ -705,7 +745,7 @@ async fn settings_save(State(s): S, Json(r): Json<SaveReq>) -> ApiResult {
     let path = cfg_path(&s)?;
     let st = s.clone();
     let saved = tokio::task::spawn_blocking(move || -> Result<Result<Value, ApiError>> {
-        let on_disk = std::fs::read_to_string(&path)?;
+        let on_disk = read_config(&path)?;
         if on_disk.replace("\r\n", "\n") != r.base.replace("\r\n", "\n") {
             return Ok(Err(ApiError(
                 StatusCode::CONFLICT,
@@ -725,6 +765,10 @@ async fn settings_save(State(s): S, Json(r): Json<SaveReq>) -> ApiResult {
         // Keep the file's line endings: the page always sends \n.
         let text =
             if on_disk.contains("\r\n") { r.text.replace("\r\n", "\n").replace('\n', "\r\n") } else { r.text.clone() };
+        // The first save makes the file, and maybe its folder.
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
         let tmp = path.with_extension("toml.saving");
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, &path)?;
@@ -753,4 +797,66 @@ async fn settings_save(State(s): S, Json(r): Json<SaveReq>) -> ApiResult {
         });
     }
     Ok(Json(v))
+}
+
+// --- setup ---
+
+/// The git repositories on this machine, and which of them Atlas reads already.
+async fn setup_find(State(s): S) -> ApiResult {
+    let cfg = s.cfg();
+    let v = tokio::task::spawn_blocking(move || {
+        let (found, cut) = discover::search(&discover::roots(), &discover::LIMITS);
+        let known: Vec<PathBuf> = cfg.repos.iter().filter_map(|r| r.path.canonicalize().ok()).collect();
+        let repos: Vec<Value> = found
+            .iter()
+            .map(|f| {
+                let added = f.path.canonicalize().is_ok_and(|p| known.contains(&p));
+                json!({ "name": f.name, "path": f.path.to_string_lossy(), "host": f.host, "used": f.used, "added": added })
+            })
+            .collect();
+        json!({ "repos": repos, "cut": cut })
+    })
+    .await?;
+    Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct InspectReq {
+    path: String,
+}
+async fn setup_inspect(Json(r): Json<InspectReq>) -> ApiResult {
+    Ok(Json(tokio::task::spawn_blocking(move || setup::inspect(&r.path)).await??))
+}
+
+#[derive(Deserialize)]
+struct DraftReq {
+    /// The atlas.toml to add to; empty for a new one.
+    text: String,
+    repos: Vec<setup::Choice>,
+    since: Option<String>,
+}
+/// atlas.toml with the chosen repositories in it. Nothing is written: the page saves it like any other draft.
+async fn setup_draft(State(s): S, Json(r): Json<DraftReq>) -> ApiResult {
+    let path = cfg_path(&s)?;
+    let v = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let text = setup::draft(&r.text, &r.repos, r.since.as_deref())?;
+        let check = settings::check(&text, &path);
+        Ok(json!({ "text": text, "check": check }))
+    })
+    .await??;
+    Ok(Json(v))
+}
+
+/// Adds `atlas mcp` to Claude Code, for every project of this user.
+async fn setup_claude(State(s): S) -> ApiResult {
+    let path = cfg_path(&s)?;
+    let bin = enrich::claude_bin(&s.cfg()).ok_or_else(|| anyhow!("Claude Code was not found on this computer"))?;
+    let exe = update::remember_exe()?;
+    let new = tokio::task::spawn_blocking(move || setup::connect_claude(&bin, exe, &path)).await??;
+    s.job.lock().unwrap().note(
+        "setup",
+        "ok",
+        if new { "Claude Code can ask Atlas now" } else { "Claude Code already had an atlas server" },
+    );
+    Ok(Json(json!({ "new": new })))
 }

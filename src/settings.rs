@@ -2,6 +2,7 @@
 //! layout, and tells twin candidates apart (replayed lines versus one line merged into the other).
 
 use crate::config::{self, RawConfig};
+use crate::remote::Links;
 use crate::{git, index};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -178,6 +179,73 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
     Ok(place_new_tables(doc))
 }
 
+/// The draft, or the start of a new file when there is none yet.
+pub fn or_new(text: &str) -> String {
+    if !text.trim().is_empty() {
+        return text.to_string();
+    }
+    "# What Atlas reads. Change it here or in the Settings tab. Every key is explained in\n\
+     # https://github.com/ognjen004028/atlas/blob/main/atlas.example.toml\n\
+     since = \"12 months ago\"\n"
+        .to_string()
+}
+
+/// Sets a key above the `[[repo]]` tables, keeping a comment behind the old value.
+pub fn set_key(text: &str, key: &str, value: &str) -> Result<String> {
+    let mut doc: DocumentMut = text.parse().context("fix the TOML error first")?;
+    let mut new: toml_edit::Value = value.into();
+    match doc.get_mut(key) {
+        // In place: `insert` would drop the comment above the key.
+        Some(item) => {
+            if let Some(old) = item.as_value() {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(new);
+        }
+        None => {
+            doc.insert(key, Item::Value(new));
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Adds a `[[repo]]` after the others. A name that is taken gets a number: the index tells repos apart by name.
+pub fn add_repo(text: &str, name: &str, path: &str, patterns: &[String], links: Option<&Links>) -> Result<String> {
+    let mut doc: DocumentMut = text.parse().context("fix the TOML error first")?;
+    let repos = doc
+        .entry("repo")
+        .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| anyhow!("repo is not a list of [[repo]] tables"))?;
+    let taken = |name: &str| repos.iter().any(|r| r.get("name").and_then(Item::as_str) == Some(name));
+    let name = std::iter::once(name.to_string())
+        .chain((2..).map(|n| format!("{name}-{n}")))
+        .find(|n| !taken(n))
+        .expect("there is always another number");
+
+    let mut t = Table::new();
+    t.decor_mut().set_prefix("\n");
+    t.insert("name", toml_edit::value(name));
+    // Forward slashes work in git and need no escaping in TOML.
+    t.insert("path", toml_edit::value(if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() }));
+    let mut branches = toml_edit::Array::new();
+    for p in patterns {
+        let mut v = literal(p);
+        v.decor_mut().set_prefix("\n  ");
+        branches.push_formatted(v);
+    }
+    branches.set_trailing("\n");
+    branches.set_trailing_comma(true);
+    t.insert("branches", toml_edit::value(branches));
+    if let Some(l) = links {
+        t.insert("commit_url", toml_edit::value(&l.commit_url));
+        t.insert("pr_url", toml_edit::value(&l.pr_url));
+        t.insert("work_item_url", toml_edit::value(&l.work_item_url));
+    }
+    repos.push(t);
+    Ok(place_new_tables(doc))
+}
+
 /// `[[repo.environment]]` tables made here have no position, and toml_edit writes those at the end of the document,
 /// where they would belong to the last `[[repo]]`. Number every table in document order, each new one right after
 /// the tables of its own repo.
@@ -185,8 +253,9 @@ fn place_new_tables(mut doc: DocumentMut) -> String {
     let mut pos = 0isize;
     if let Some(repos) = doc.get_mut("repo").and_then(Item::as_array_of_tables_mut) {
         for repo in repos.iter_mut() {
-            if let Some(p) = repo.position() {
-                pos = pos.max(p);
+            match repo.position() {
+                Some(p) => pos = pos.max(p),
+                None => repo.set_position(Some(pos)),
             }
             if let Some(envs) = repo.get_mut("environment").and_then(Item::as_array_of_tables_mut) {
                 for env in envs.iter_mut() {
@@ -203,7 +272,7 @@ fn place_new_tables(mut doc: DocumentMut) -> String {
 
 /// A branch name as a regex that matches only it. Unlike `regex::escape`, `-` stays as it is: it only means something
 /// inside a character class, and branch names are full of it.
-fn escape_name(name: &str) -> String {
+pub(crate) fn escape_name(name: &str) -> String {
     let mut out = String::with_capacity(name.len() + 4);
     for c in name.chars() {
         if r"\.+*?()|[]{}^$".contains(c) {

@@ -53,6 +53,7 @@ nav button { background: none; padding: 4px 0; color: var(--dim); }
 nav button:hover { background: none; color: var(--text); }
 nav button.on { color: var(--text); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 8px; }
 .tools { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+#repo:empty { display: none; }
 /* Search words where they show on a result: an oak wash with an oak underline. */
 mark { background: var(--oak-bg); color: inherit; text-decoration: underline; text-decoration-color: var(--oak); text-decoration-thickness: 1.5px; text-underline-offset: 3px; border-radius: 2px; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
 
@@ -130,17 +131,17 @@ button.swap { padding: 5px 9px; color: var(--dim); }
 .card { background: var(--panel); border-radius: var(--r-box); padding: 13px 16px; margin-top: 10px; cursor: pointer; }
 .card:hover { background: var(--panel-hi); }
 .card.sel { outline: 2px solid var(--ring); outline-offset: 0; }
-/* A light follows the pointer over the results: soft on the card under it, sharper on the edges of the cards around it.
-   app.js keeps --x and --y, the pointer's place in each card. */
+/* A light follows the pointer over a list of cards: soft on the card under it, sharper on the edges of the cards around
+   it. app.js keeps --x and --y, the pointer's place in each card. */
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
-  .card { position: relative; --x: -999px; --y: -999px; }
-  .card:hover { --off: #9c9389; background: radial-gradient(circle 360px at var(--x) var(--y), rgba(237, 232, 225, .05), transparent) var(--panel); }
-  .card::before { content: ""; position: absolute; inset: 0; padding: 1px; border-radius: inherit; pointer-events: none; opacity: 0; transition: opacity .2s ease-out;
+  .lit { position: relative; --x: -999px; --y: -999px; }
+  .lit:hover { --off: #9c9389; background: radial-gradient(circle 360px at var(--x) var(--y), rgba(237, 232, 225, .05), transparent) var(--panel); }
+  .lit::before { content: ""; position: absolute; inset: 0; padding: 1px; border-radius: inherit; pointer-events: none; opacity: 0; transition: opacity .2s ease-out;
     background: radial-gradient(circle 240px at var(--x) var(--y), rgba(237, 232, 225, .5), transparent);
     mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0); }
-  #results:hover .card::before { opacity: 1; }
-  #results .card:hover::before { background-color: rgba(237, 232, 225, .12); }
-  #results .card:active::before { opacity: 0; }
+  .lights:hover .lit::before { opacity: 1; }
+  .lights .lit:hover::before { background-color: rgba(237, 232, 225, .12); }
+  .lights .lit:active::before { opacity: 0; }
 }
 .card-head { display: flex; align-items: baseline; gap: 16px; }
 .card h3 { margin: 0; font-size: 15px; font-weight: 500; flex: 1; min-width: 0; }
@@ -237,6 +238,65 @@ details.variant summary { cursor: pointer; font-size: 13px; }
 #set-refs .via { color: var(--dim); font: 11px var(--mono); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .verdict-fits { color: var(--ok); } .verdict-contains, .verdict-same, .verdict-unrelated { color: var(--part); }
 
+/* --- setup --- */
+#setup-steps { display: none; list-style: none; margin: 0; padding: 0; gap: 18px; color: var(--off); }
+#setup-steps [aria-current] { color: var(--text); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 8px; }
+#setup-steps .done { color: var(--ok); }
+/* From the first paint on: the server writes the class. */
+body.setup #setup-steps { display: flex; }
+body.setup :is(nav, .tools, #console, #tab-search) { display: none; }
+#setup { max-width: 760px; margin: 0 auto; padding-top: 8px; }
+#setup h2 { margin: 0 0 2px; font-size: 20px; font-weight: 500; text-wrap: balance; outline: none; }
+#setup h3 { margin: 28px 0 0; font-size: 14px; font-weight: 400; color: var(--dim); }
+#setup .hint { margin: 0; font-size: 14px; }
+#setup .row { margin: 16px 0 0; }
+#setup .err { color: var(--err); }
+.busy::before { content: ""; box-sizing: border-box; display: inline-block; width: 12px; height: 12px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--con-hi2); border-top-color: var(--con-ochre); border-radius: 50%; animation: spin .8s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .busy::before { animation: none; border-color: var(--con-ochre); } }
+.choices { display: grid; gap: 6px; margin-top: 12px; }
+.choices.tight { gap: 4px; }
+.choice { display: flex; align-items: center; gap: 14px; padding: 10px 14px; background: var(--panel); border-radius: var(--r-box); }
+.tight .choice { padding: 6px 14px; }
+label.choice { cursor: pointer; }
+label.choice:hover { background-color: var(--panel-hi); }
+label.choice:has(:focus-visible) { outline: 2px solid var(--text); outline-offset: 0; }
+label.choice :focus-visible { outline: none; }
+.choice.off { color: var(--dim); cursor: default; }
+.choice input[type=checkbox] { flex: none; width: 15px; height: 15px; margin: 0; }
+.choice .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.choice b { display: block; font-weight: 500; }
+.choice b + code, .choice .sub { display: block; color: var(--dim); font-size: 12px; }
+.choice .sub { font-size: 13px; }
+.choice .n, .choice .ago { color: var(--dim); font-size: 13px; white-space: nowrap; }
+.choice .ago { width: 78px; text-align: right; font-variant-numeric: tabular-nums; }
+.choice .state { color: var(--ok); white-space: nowrap; }
+.choice > button { flex: none; }
+.su-tabs { display: flex; flex-wrap: wrap; gap: 6px 20px; margin-top: 16px; }
+.su-tabs button { background: none; padding: 4px 0; color: var(--dim); }
+.su-tabs button:hover { color: var(--text); }
+.su-tabs button.on { color: var(--text); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; }
+.su-tabs span { color: var(--off); font-size: 12px; font-variant-numeric: tabular-nums; }
+.su-tabs .bad span { color: var(--err); }
+#su-more { margin-top: 10px; }
+.su-options { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px 24px; align-items: center; margin-top: 16px; }
+.su-options select { margin-left: 6px; }
+.su-options input { width: 15px; height: 15px; margin: 0 6px 0 0; vertical-align: -2px; }
+#su-preview { margin-top: 20px; padding: 12px 16px 14px; border-radius: var(--r-box); background: var(--row); }
+#su-preview .hint { font-size: 12px; margin-bottom: 6px; }
+#su-preview h3 { margin: 0; font-size: 15px; font-weight: 500; color: var(--text); flex: 1; }
+/* The way on stays in view under a long list. */
+.su-foot { position: sticky; bottom: 0; display: flex; align-items: center; gap: 12px; margin-top: 8px; padding: 14px 0; background: var(--bg); }
+.su-say { flex: 1; min-width: 0; color: var(--dim); overflow-wrap: anywhere; }
+#su-log { list-style: none; margin: 14px 0 0; padding: 12px 16px; border-radius: var(--r-box); background: var(--con-bg); color: var(--con-text); font: 12px/1.9 var(--mono); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+#su-log .done::before { content: "✓"; display: inline-block; width: 20px; color: var(--con-sage); }
+#su-log .wait { padding-left: 20px; color: var(--con-dim); }
+#su-log .err { padding-left: 20px; color: var(--con-clay); }
+#su-env-list { list-style: none; margin: 0; padding: 0; font: 12px/1.8 var(--mono); color: var(--ok); }
+#su-env-list span { color: var(--dim); }
+#setup #su-env { margin: 8px 0 2px; }
+#su-env #su-env-ref { flex: 1; min-width: 160px; }
+.hint.lead { margin: 16px 0 0; }
+
 .editor { display: flex; height: calc(100vh - 170px); min-height: 360px; overflow: auto; border-radius: var(--r-box); background: var(--panel); font: 13px/20px var(--mono); position: sticky; top: 70px; }
 #gutter { padding: 10px 10px; text-align: right; color: var(--ring); white-space: pre; user-select: none; position: sticky; left: 0; background: var(--row); min-width: 3.2em; height: max-content; min-height: 100%; }
 #gutter .err { color: var(--bg); background: var(--err); border-radius: 3px; padding: 0 3px; }
@@ -255,5 +315,6 @@ details.variant summary { cursor: pointer; font-size: 13px; }
   .tools { margin-left: 0; flex-wrap: wrap; }
   main { padding: 14px; }
   .card-head { flex-direction: column; gap: 2px; }
+  .choice .n { display: none; }
   .say { white-space: normal; }
 }

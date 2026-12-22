@@ -1,11 +1,14 @@
 mod config;
 mod db;
+mod discover;
 mod enrich;
 mod git;
 mod index;
 mod mcp;
 mod query;
+mod remote;
 mod settings;
+mod setup;
 mod update;
 mod web;
 mod workitems;
@@ -21,7 +24,7 @@ const USAGE: &str = "atlas: where is a feature, across your repos and release br
 usage:
   atlas index [--fetch]        index tracked branches (only what moved)
   atlas enrich [--limit N]     have Claude describe changes for search (default 200)
-  atlas serve [--open]         web UI on http://localhost:<port>
+  atlas serve [--open]         web UI on http://localhost:<port>; sets Atlas up on the first start
   atlas mcp                    MCP server on stdio
   atlas search <text>          search from the terminal
   atlas where <id|sha|text>    branches that have a change
@@ -78,6 +81,9 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if cmd == "serve" {
+        return serve(config_arg.as_deref(), args[1..].iter().any(|a| a == "--open"));
+    }
     let cfg_path = config::locate(config_arg.as_deref())?;
     let cfg = config::load(&cfg_path)?;
     let rest = &args[1..];
@@ -109,19 +115,6 @@ fn main() -> Result<()> {
             let n =
                 enrich::run(&conn, &cfg, limit, |done, ok| eprintln!("  {done} done ({ok} described in last batch)"))?;
             println!("described {n} changes, {} left", enrich::pending_count(&conn)?);
-        }
-        "serve" => {
-            let open = rest.iter().any(|a| a == "--open");
-            let conn = db::open(&cfg.db)?;
-            let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()?;
-            let end = rt.block_on(web::serve(cfg, cfg_path, conn, open))?;
-            // Do not wait for what still runs in the background, such as a download.
-            rt.shutdown_background();
-            if end == web::End::Restart {
-                // The page is open already and comes back by itself.
-                let again: Vec<String> = std::env::args().skip(1).filter(|a| a != "--open").collect();
-                update::start_over(&again)?;
-            }
         }
         "mcp" => {
             let conn = db::open(&cfg.db)?;
@@ -177,6 +170,34 @@ fn main() -> Result<()> {
             }
         }
         other => bail!("unknown command {other}\n\n{USAGE}"),
+    }
+    Ok(())
+}
+
+/// The web UI. Unlike the other commands it starts without a config that loads: the page then sets Atlas up, or shows
+/// what is wrong with the file.
+fn serve(config_arg: Option<&str>, open: bool) -> Result<()> {
+    let path = match config::find(config_arg) {
+        // Named on the command line or in ATLAS_CONFIG: a mistyped path should not become a new file.
+        Some(p) if !p.exists() => bail!("there is no file {}", p.display()),
+        Some(p) => p,
+        None => config::default_path(),
+    };
+    let (cfg, error) = config::load_or_setup(&path);
+    if let Some(e) = error {
+        eprintln!("atlas: {e:#}\natlas: open Settings in the page to fix it");
+    } else if cfg.problem.is_some() {
+        eprintln!("atlas: not set up yet, open the page to choose your repositories");
+    }
+    let conn = db::open(&cfg.db)?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(4).build()?;
+    let end = rt.block_on(web::serve(cfg, path, conn, open))?;
+    // Do not wait for what still runs in the background, such as a download.
+    rt.shutdown_background();
+    if end == web::End::Restart {
+        // The page is open already and comes back by itself.
+        let again: Vec<String> = std::env::args().skip(1).filter(|a| a != "--open").collect();
+        update::start_over(&again)?;
     }
     Ok(())
 }

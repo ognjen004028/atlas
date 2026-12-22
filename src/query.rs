@@ -347,9 +347,14 @@ pub fn repos(conn: &Connection, cfg: &Config) -> Result<Value> {
             }
             None => (vec![], 0, 0),
         };
+        // Set once a repo has been indexed to the end.
+        let ready: bool =
+            conn.query_row("SELECT COUNT(*) FROM repos WHERE name = ?1 AND rebuild_key IS NOT NULL", [&r.name], |x| {
+                x.get(0)
+            })?;
         let titles: i64 = conn.query_row("SELECT COUNT(*) FROM work_items WHERE repo = ?1", [&r.name], |x| x.get(0))?;
         out.push(json!({
-            "name": r.name, "indexed": id.is_some(), "branches": branches, "environments": envs,
+            "name": r.name, "indexed": id.is_some(), "ready": ready, "branches": branches, "environments": envs,
             "changes": changes, "enriched": enriched, "work_item_titles": titles,
             "twins": r.twins, "variant_label": r.variant_label,
         }));

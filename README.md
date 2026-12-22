@@ -86,9 +86,8 @@ cargo `target` folder are never replaced on their own. `check_updates = false` i
 ## Use
 
 ```powershell
-copy atlas.example.toml atlas.toml     # then edit: repos, tracked branches, twins
+atlas serve --open                      # http://127.0.0.1:4377, and the setup on the first start
 atlas index --fetch                     # git fetch --all, then index what moved
-atlas serve --open                      # http://127.0.0.1:4377
 atlas enrich --limit 200                # optional: Claude describes changes for search
 atlas search pdf watermark
 atlas where 123456
@@ -100,6 +99,23 @@ atlas titles                                  # work item titles from Azure DevO
 Indexing is incremental: only branches whose tip moved are re-read, and only commits that are new get their metadata and patch-id. `serve` and `mcp` catch up on start, without fetching.
 
 `enrich` runs `claude -p` with no tools and no session saved, 20 changes per call and 4 calls at a time (`enrich_parallel` in `atlas.toml`, 1 to 16). Results are cached per change key, so they survive re-indexing. It needs a signed-in Claude CLI: run `claude auth login` once, or `claude setup-token` and set `CLAUDE_CODE_OAUTH_TOKEN`.
+
+### First start
+
+Without an `atlas.toml`, the page sets Atlas up in three steps:
+
+1. **Repositories.** The git repositories on this computer, most recently used first. Pick some, or paste a folder path.
+   Atlas looks through your home folder and fixed drives for them only while this screen is open, and nothing it finds
+   leaves the computer.
+2. **Branches.** The main branch and the newest releases are ticked. *Track new release branches* also takes in the ones
+   made later (`release-7` and up, not `release-3`). How far back to read is 6, 12 or 24 months.
+3. **First index.** Search opens as soon as the first repository is done. Links to commits, pull requests and work items
+   are worked out from a GitHub or Azure DevOps remote. Optional from there: adding `atlas mcp` to Claude Code, having
+   Claude describe changes, and naming environments.
+
+The result is a plain `~/.atlas/atlas.toml`. Setup never replaces a file that is there. A file that does not load opens in
+*Settings*, with what is wrong with it. To write the file by hand instead, start from
+[atlas.example.toml](atlas.example.toml).
 
 ## Filters
 
@@ -130,6 +146,9 @@ The web UI's *Settings* tab edits `atlas.toml` in two ways that stay in step:
 - **As TOML**, in a highlighted editor. Every change is checked as you type, as `atlas` would load it: a broken line is
   marked, and patterns that match nothing, twins that are not tracked and environments that do not resolve are
   flagged.
+
+*Add repository* finds another repository on this computer and picks its branches, the way the first start does, and adds
+it to the draft.
 
 Nothing is written until *Save & reload* (Ctrl+S). It refuses a draft that would not load, or a file that changed on
 disk meanwhile, and otherwise puts the new config in force at once: the server indexes the branches it now tracks
