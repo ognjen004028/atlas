@@ -2,6 +2,30 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- Atlas is an app on Windows: its own window, with icons in the Start menu and on the desktop, and no terminal or
+  browser tab. The install line opens it. If you update from 0.7.0, run `atlas app` once: it adds the app and the icons.
+- A tray icon opens Atlas, starts *Fetch and index* and quits. Closing the window keeps Atlas in the tray, or quits it if
+  you choose that in *Settings* (`on_close` in `atlas.toml`).
+- Atlas sets itself up. Without an `atlas.toml`, it finds the git repositories on your computer, suggests their main and
+  release branches, and indexes them while you add links, environments and Claude Code. *Add repository* in *Settings*
+  works the same way.
+- *Track new release branches* follows releases that don't exist yet, so nobody has to add each one.
+- Search starts with the latest changes instead of an empty page.
+
+### Changed
+- Updates install by themselves. The header says when one is ready, with *Restart now*, and the app moves to it on its own
+  while its window is closed. `check_updates = false` turns this off.
+- From this version on, an agent's `atlas mcp` moves to a new version within the same session. Sessions still open on
+  0.7.0 keep working, and new ones start on the new version.
+- Release notes in the page are formatted instead of raw markdown.
+- `atlas serve` starts without a config, or with a broken one, and the page helps to fix it.
+
+### Fixed
+- A repository that fails to index no longer stops the ones after it.
+
 ## [0.7.0] - 2026-12-22
 
 ### Added
