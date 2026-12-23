@@ -31,11 +31,18 @@ Some lines are replayed into each other rather than merged, for example a releas
 
 An environment is a name and the ref deployed there: a branch, a tag or a sha. It is indexed like a branch, so it gets a name on every search result, a column in the matrix, and can be either side of Compare ("what is on the release branch that PROD does not have yet").
 
+Where the tracker's API is out of reach, *Settings* reads them from a screenshot: *Import from screenshot* under
+Environments takes a picture of a pipeline's Releases list, and Claude reads which release is on each stage (it needs
+the Claude CLI, like *Describe*; Atlas does not keep the picture). Each environment is pinned to the commit its release
+was made from: the last one on the branch before the release was created, so an estimate, shown with `≈`, and read in this
+computer's time zone. You check the list first, and name the stages whose label is cut off; Atlas remembers those names.
+It is as current as the screenshot, and its `note` in `atlas.toml` says from when.
+
 ## Work item titles
 
 Titles show under each change and are searched like everything else. Two ways in:
 
-- `atlas import query.csv`: a CSV export of a work item query (needs `ID` and `Title`, reads `Work Item Type` and `State`, and takes the deepest `Title n` of a tree query). Works where the tracker's API is out of reach, and from the web UI (*Import titles*).
+- `atlas import query.csv`: a CSV export of a work item query (needs `ID` and `Title`, reads `Work Item Type` and `State`, and takes the deepest `Title n` of a tree query). Works where the tracker's API is out of reach, and from the web UI (*Import titles from CSV*).
 - `atlas titles`: the Azure DevOps REST API, with `work_item_api` set and a token in `ATLAS_ADO_TOKEN` (or the variable `work_item_token_env` names). The token goes to `curl` on stdin, never on a command line. *Fetch & index* in the web UI does this too.
 
 Titles are also given to Claude by `enrich`, which makes the summaries better.

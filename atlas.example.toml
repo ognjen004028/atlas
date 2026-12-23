@@ -75,3 +75,4 @@ work_item_patterns = ['\b(\d{5,7})\b']
 # [[repo.environment]]
 # name = "PROD"
 # ref = "origin/release/release-5"
+# note = "shown instead of the ref"

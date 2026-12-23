@@ -337,7 +337,12 @@ pub fn repos(conn: &Connection, cfg: &Config) -> Result<Value> {
         let (branches, changes, enriched) = match id {
             Some(id) => {
                 let all = branches(conn, Some(r), id)?;
-                envs = all.iter().filter(|b| b.is_env()).map(|b| json!({ "name": b.name, "ref": b.git_ref })).collect();
+                let note = |n: &str| r.environments.iter().find(|e| e.name == n).and_then(|e| e.note.as_deref());
+                envs = all
+                    .iter()
+                    .filter(|b| b.is_env())
+                    .map(|b| json!({ "name": b.name, "ref": b.git_ref, "note": note(&b.name) }))
+                    .collect();
                 let b: Vec<String> = all.into_iter().filter(|b| !b.is_env()).map(|b| b.name).collect();
                 let (c, e): (i64, i64) =
                     conn.query_row("SELECT COUNT(*), COUNT(summary) FROM changes WHERE repo_id = ?1", [id], |r| {

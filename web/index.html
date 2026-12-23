@@ -24,7 +24,7 @@
   <div class="tools">
     <select id="repo" title="Repository"></select>
     <button id="btn-index" title="git fetch --all, then index moved branches">Fetch and index</button>
-    <button id="btn-import" title="Work item titles from a CSV export of a query (ID and Title columns)">Import titles</button>
+    <button id="btn-import" title="Work item titles from a CSV export of a query (ID and Title columns)">Import titles from CSV</button>
     <input id="csv" type="file" accept=".csv,text/csv" hidden>
     <button id="btn-enrich" title="Have Claude describe changes so search finds them by meaning">Describe</button>
   </div>
@@ -107,6 +107,15 @@
           <input id="env-ref" placeholder="Branch, tag or sha" list="env-refs">
           <datalist id="env-refs"></datalist>
           <button id="env-add">Add</button>
+          <button id="shot-open" title="Read what is deployed where from a screenshot of a releases dashboard">Import from screenshot</button>
+        </div>
+        <div id="shot" hidden>
+          <button id="shot-drop" class="picture">Paste a screenshot of the Releases list (Ctrl+V), drop it here, or click to choose a file</button>
+          <input id="shot-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+          <p id="shot-say" class="hint" role="status">Claude reads the picture. Atlas does not keep it.</p>
+          <label id="shot-remote-row" hidden>Branches from <select id="shot-remote"></select></label>
+          <div id="shot-rows"></div>
+          <div class="row"><button id="shot-use" class="primary" hidden>Add to settings</button><button id="shot-cancel">Cancel</button></div>
         </div>
         <div class="app-only">
           <h4 id="set-close-title">When the window closes</h4>
@@ -194,5 +203,6 @@
 <script src="/assets/notes.js"></script>
 <script src="/assets/app.js"></script>
 <script src="/assets/setup.js"></script>
+<script src="/assets/deployed.js"></script>
 </body>
 </html>

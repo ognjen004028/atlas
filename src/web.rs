@@ -1,5 +1,5 @@
 use crate::config::{self, Config};
-use crate::{db, discover, enrich, index, query, settings, setup, update, workitems};
+use crate::{db, deployed, discover, enrich, index, query, settings, setup, update, workitems};
 use anyhow::{Context, Result, anyhow};
 use axum::{
     Json, Router,
@@ -306,6 +306,8 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/api/settings/edit", post(settings_edit))
         .route("/api/settings/relation", post(settings_relation))
         // POST throughout, reads included: only the Atlas page may have the disk searched.
+        .route("/api/environments/read", post(environments_read).layer(DefaultBodyLimit::max(16 << 20)))
+        .route("/api/environments/match", post(environments_match))
         .route("/api/setup/find", post(setup_find))
         .route("/api/setup/inspect", post(setup_inspect))
         .route("/api/setup/draft", post(setup_draft))
@@ -792,6 +794,37 @@ struct RelationReq {
 async fn settings_relation(Json(r): Json<RelationReq>) -> ApiResult {
     let v = tokio::task::spawn_blocking(move || settings::relation(&config::expand(&r.path), &r.a, &r.b)).await??;
     Ok(Json(v))
+}
+
+#[derive(Deserialize)]
+struct PictureReq {
+    media_type: String,
+    /// base64
+    data: String,
+}
+/// What is deployed where, from a screenshot of a releases dashboard. The picture goes to Claude and is not kept.
+async fn environments_read(State(s): S, Json(r): Json<PictureReq>) -> ApiResult {
+    let cfg = s.cfg();
+    s.job.lock().unwrap().note("environments", "info", "Claude is reading a screenshot of a releases dashboard");
+    let result = tokio::task::spawn_blocking(move || deployed::read(&cfg, &r.media_type, &r.data)).await?;
+    let (level, line) = match &result {
+        Ok(v) => ("ok", format!("{} deployed stages read", v["rows"].as_array().map_or(0, Vec::len))),
+        Err(e) => ("error", format!("reading the screenshot failed: {e:#}")),
+    };
+    s.job.lock().unwrap().note("environments", level, &line);
+    Ok(Json(result?))
+}
+
+#[derive(Deserialize)]
+struct MatchReq {
+    path: String,
+    remote: Option<String>,
+    releases: Vec<deployed::Ask>,
+}
+/// The commits those releases were made from.
+async fn environments_match(Json(r): Json<MatchReq>) -> ApiResult {
+    let find = move || deployed::matches(&config::expand(&r.path), r.remote.as_deref(), &r.releases);
+    Ok(Json(tokio::task::spawn_blocking(find).await??))
 }
 
 #[derive(Deserialize)]

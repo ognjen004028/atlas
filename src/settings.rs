@@ -74,7 +74,7 @@ fn repo_report(r: &config::RawRepo) -> Value {
             if !refs.is_empty() && !resolves {
                 warnings.push(format!("environment {} points at {}, which does not resolve", e.name, e.git_ref));
             }
-            json!({ "name": e.name, "ref": e.git_ref, "resolves": resolves })
+            json!({ "name": e.name, "ref": e.git_ref, "note": e.note, "resolves": resolves })
         })
         .collect();
     json!({
@@ -119,10 +119,22 @@ pub enum Edit {
         repo: usize,
         index: usize,
     },
+    /// Point environments at new refs, by name; the ones that are not there yet are added.
+    SetEnvironments {
+        repo: usize,
+        environments: Vec<NewEnvironment>,
+    },
     /// What closing the app's window does.
     OnClose {
         value: config::OnClose,
     },
+}
+
+#[derive(Deserialize)]
+pub struct NewEnvironment {
+    pub name: String,
+    pub git_ref: String,
+    pub note: String,
 }
 
 /// Applies `edit` to the draft and returns the new text. Comments, order and the rest of the layout are kept.
@@ -142,7 +154,8 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
         | Edit::AddTwin { repo, .. }
         | Edit::RemoveTwin { repo, .. }
         | Edit::AddEnvironment { repo, .. }
-        | Edit::RemoveEnvironment { repo, .. } => *repo,
+        | Edit::RemoveEnvironment { repo, .. }
+        | Edit::SetEnvironments { repo, .. } => *repo,
         Edit::OnClose { .. } => unreachable!("handled above"),
     };
     let repo = repos.get_mut(repo_index).ok_or_else(|| anyhow!("there is no repo {repo_index}"))?;
@@ -168,15 +181,31 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
             if name.trim().is_empty() || git_ref.trim().is_empty() {
                 bail!("an environment needs a name and a ref");
             }
-            let envs = repo
-                .entry("environment")
-                .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
-                .as_array_of_tables_mut()
-                .ok_or_else(|| anyhow!("environment is not a list of [[repo.environment]] tables"))?;
-            let mut t = Table::new();
-            t.insert("name", toml_edit::value(name.trim()));
-            t.insert("ref", toml_edit::value(git_ref.trim()));
-            envs.push(t);
+            environments(repo)?.push(environment(name, git_ref));
+        }
+        Edit::SetEnvironments { environments: new, .. } => {
+            let envs = environments(repo)?;
+            for (i, e) in new.iter().enumerate() {
+                let name = e.name.trim();
+                if name.is_empty() || e.git_ref.trim().is_empty() {
+                    bail!("an environment needs a name and a ref");
+                }
+                if new[..i].iter().any(|o| o.name.trim() == name) {
+                    bail!("{name} is there twice: give each environment its own name");
+                }
+                let old = envs.iter_mut().find(|t| t.get("name").and_then(Item::as_str) == Some(name));
+                match old {
+                    Some(t) => {
+                        set_value(t, "ref", e.git_ref.trim());
+                        set_value(t, "note", &e.note);
+                    }
+                    None => {
+                        let mut t = environment(name, &e.git_ref);
+                        t.insert("note", toml_edit::value(&e.note));
+                        envs.push(t);
+                    }
+                }
+            }
         }
         Edit::RemoveEnvironment { index, .. } => {
             let envs = repo
@@ -193,6 +222,37 @@ pub fn apply(text: &str, edit: &Edit) -> Result<String> {
     Ok(place_new_tables(doc))
 }
 
+/// The `[[repo.environment]]` tables of a repo, none yet included.
+fn environments(repo: &mut Table) -> Result<&mut ArrayOfTables> {
+    repo.entry("environment")
+        .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+        .as_array_of_tables_mut()
+        .ok_or_else(|| anyhow!("environment is not a list of [[repo.environment]] tables"))
+}
+
+fn environment(name: &str, git_ref: &str) -> Table {
+    let mut t = Table::new();
+    t.insert("name", toml_edit::value(name.trim()));
+    t.insert("ref", toml_edit::value(git_ref.trim()));
+    t
+}
+
+/// Sets a key of a table in place: `insert` would drop the comment above it.
+fn set_value(t: &mut Table, key: &str, value: &str) {
+    let mut new: toml_edit::Value = value.into();
+    match t.get_mut(key) {
+        Some(item) => {
+            if let Some(old) = item.as_value() {
+                *new.decor_mut() = old.decor().clone();
+            }
+            *item = Item::Value(new);
+        }
+        None => {
+            t.insert(key, Item::Value(new));
+        }
+    }
+}
+
 /// The draft, or the start of a new file when there is none yet.
 pub fn or_new(text: &str) -> String {
     if !text.trim().is_empty() {
@@ -207,19 +267,7 @@ pub fn or_new(text: &str) -> String {
 /// Sets a key above the `[[repo]]` tables, keeping a comment behind the old value.
 pub fn set_key(text: &str, key: &str, value: &str) -> Result<String> {
     let mut doc: DocumentMut = text.parse().context("fix the TOML error first")?;
-    let mut new: toml_edit::Value = value.into();
-    match doc.get_mut(key) {
-        // In place: `insert` would drop the comment above the key.
-        Some(item) => {
-            if let Some(old) = item.as_value() {
-                *new.decor_mut() = old.decor().clone();
-            }
-            *item = Item::Value(new);
-        }
-        None => {
-            doc.insert(key, Item::Value(new));
-        }
-    }
+    set_value(doc.as_table_mut(), key, value);
     Ok(doc.to_string())
 }
 

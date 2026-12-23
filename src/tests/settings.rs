@@ -109,6 +109,31 @@ fn environments_land_in_their_own_repo() {
 }
 
 #[test]
+fn deployed_environments_are_updated_in_place_or_added() {
+    let new = |name: &str, git_ref: &str| settings::NewEnvironment {
+        name: name.into(),
+        git_ref: git_ref.into(),
+        note: format!("about {git_ref}"),
+    };
+    let text = TWO_REPOS.replace("ref = \"origin/main\"", "# by hand\nref = \"origin/main\" # for now");
+    let out = apply(&text, Edit::SetEnvironments { repo: 0, environments: vec![new("QA", "abc"), new("PROD", "def")] });
+    let cfg = load(&out);
+    let envs: Vec<_> = cfg.repos[0]
+        .environments
+        .iter()
+        .map(|e| (e.name.as_str(), e.git_ref.as_str(), e.note.as_deref().unwrap()))
+        .collect();
+    assert_eq!(envs, [("PROD", "def", "about def"), ("QA", "abc", "about abc")], "{out}");
+    assert!(out.contains("# by hand\nref = \"def\" # for now"), "{out}");
+    assert!(cfg.repos[1].environments.is_empty(), "{out}");
+
+    let twice = Edit::SetEnvironments { repo: 0, environments: vec![new("QA", "abc"), new("QA ", "def")] };
+    assert!(settings::apply(&text, &twice).unwrap_err().to_string().contains("QA is there twice"));
+    let unnamed = Edit::SetEnvironments { repo: 0, environments: vec![new(" ", "abc")] };
+    assert!(settings::apply(&text, &unnamed).is_err());
+}
+
+#[test]
 fn check_reports_what_patterns_match() {
     let f = fixture("settings-check");
     let path = f.root.join("atlas.toml");

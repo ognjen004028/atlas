@@ -655,7 +655,7 @@ function fillBranches() {
   const envs = r.environments || [];
   const opts =
     r.branches.map((b) => `<option>${esc(b)}</option>`).join('') +
-    (envs.length ? `<optgroup label="Environments">${envs.map((e) => `<option value="${esc(e.name)}">${esc(e.name)} (${esc(e.ref)})</option>`).join('')}</optgroup>` : '');
+    (envs.length ? `<optgroup label="Environments">${envs.map((e) => `<option value="${esc(e.name)}">${esc(e.name)} (${esc(e.note || e.ref)})</option>`).join('')}</optgroup>` : '');
   const [s, d] = [$('#src').value, $('#dst').value];
   $('#src').innerHTML = opts;
   $('#dst').innerHTML = opts;
@@ -686,7 +686,7 @@ function renderJob(job) {
   const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
   log.innerHTML =
     (job.log || []).map((l) => `<li class="lvl-${esc(l.level)}"><time>${clock(l.time)}</time><span class="k">${esc(l.kind)}</span><span class="m">${esc(l.message)}</span></li>`).join('') ||
-    '<li class="lvl-info"><span class="m">Nothing has run yet. Fetch and index, Import titles and Describe log their steps here.</span></li>';
+    '<li class="lvl-info"><span class="m">Nothing has run yet. Fetch and index, Import titles from CSV and Describe log their steps here.</span></li>';
   if (atEnd) log.scrollTop = log.scrollHeight;
 }
 $('#job-toggle').addEventListener('click', () => {
@@ -1023,7 +1023,7 @@ function renderVisual() {
 
   $('#set-envs').innerHTML =
     r.environments
-      .map((e, i) => `<div class="item"><code>${esc(e.name)}</code><span class="grow n">→ ${esc(e.ref)}</span>
+      .map((e, i) => `<div class="item"><code>${esc(e.name)}</code><span class="grow n" title="${esc(e.ref)}">→ ${esc(e.note || e.ref)}</span>
         <span class="${e.resolves ? 'ok' : 'bad'}" title="${e.resolves ? 'resolves to a commit' : 'does not resolve'}">${e.resolves ? '✓' : '✗'}</span>
         <button class="rm" data-op="remove_environment" data-index="${i}" title="Remove this environment">×</button></div>`)
       .join('') || '<p class="hint">No environments.</p>';
