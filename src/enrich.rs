@@ -5,9 +5,10 @@ use crate::config::{Config, RepoConfig};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -238,7 +239,7 @@ fn ask_split(
 }
 
 /// Outer error: claude could not be run or reported an error. Inner error: the reply was unusable.
-fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Reply {
+fn ask(bin: &Path, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Reply {
     let changes: Vec<_> = batch
         .iter()
         .map(|p| json!({ "key": p.key, "title": p.title, "work_items": p.work_items, "commits": p.subjects, "files": p.files }))
@@ -253,18 +254,16 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Repl
         repo.name,
         serde_json::to_string_pretty(&changes)?
     );
+    let (ok, out, err) = claude(bin, model, &["--output-format", "json"], prompt)?;
+    parse_reply(ok, &out, &err)
+}
+
+/// Runs the Claude CLI once, without tools or a saved session: whether it succeeded, its output and its errors.
+/// `format` says how `input` and the output are written.
+pub(crate) fn claude(bin: &Path, model: &str, format: &[&str], input: String) -> Result<(bool, String, String)> {
     let mut c = Command::new(bin);
-    c.args([
-        "-p",
-        "--output-format",
-        "json",
-        "--model",
-        model,
-        "--tools",
-        "",
-        "--strict-mcp-config",
-        "--no-session-persistence",
-    ]);
+    c.arg("-p").args(format);
+    c.args(["--model", model, "--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -274,7 +273,7 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Repl
         c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting claude")?;
     let mut stdin = child.stdin.take().unwrap();
     let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(prompt.as_bytes());
+        let _ = stdin.write_all(input.as_bytes());
     });
     let mut out = String::new();
     child.stdout.take().unwrap().read_to_string(&mut out)?;
@@ -282,11 +281,20 @@ fn ask(bin: &PathBuf, model: &str, repo: &RepoConfig, batch: &[Pending]) -> Repl
     child.stderr.take().unwrap().read_to_string(&mut err)?;
     let status = child.wait()?;
     let _ = writer.join();
-    parse_reply(status.success(), &out, &err)
+    Ok((status.success(), out, err))
 }
 
 /// Reads the `claude -p --output-format json` envelope: the items when the result holds a JSON array.
 pub(crate) fn parse_reply(success: bool, out: &str, err: &str) -> Reply {
+    reply_array(success, out, err)
+}
+
+/// `parse_reply` for items of any kind.
+pub(crate) fn reply_array<T: DeserializeOwned>(
+    success: bool,
+    out: &str,
+    err: &str,
+) -> Result<std::result::Result<Vec<T>, String>> {
     let envelope: Option<serde_json::Value> = serde_json::from_str(out).ok();
     if !success || envelope.as_ref().is_some_and(|e| e["is_error"] == true) {
         let reason = envelope

@@ -4,6 +4,7 @@
 pub mod app;
 pub mod config;
 pub mod db;
+pub mod deployed;
 pub mod discover;
 pub mod enrich;
 pub mod git;

@@ -155,6 +155,32 @@ pub fn resolve(repo: &Path, rev: &str) -> Option<String> {
     run(c).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A commit as a branch shows it.
+pub struct Tip {
+    pub sha: String,
+    pub time: i64,
+    pub subject: String,
+}
+
+/// The newest first-parent commit of `rev`, from before `before` (a date and time in this computer's time zone) when
+/// there is one.
+pub fn last_before(repo: &Path, rev: &str, before: Option<&str>) -> Result<Option<Tip>> {
+    let mut c = git(repo);
+    c.args(["log", "-1", "--first-parent", "--no-color", "--format=%H%x09%ct%x09%s"]);
+    if let Some(b) = before {
+        c.arg(format!("--before={b}"));
+    }
+    c.args([rev, "--"]);
+    let out = run(c)?;
+    let mut f = out.trim_end().splitn(3, '\t');
+    let (Some(sha), Some(time)) = (f.next().filter(|s| !s.is_empty()), f.next()) else { return Ok(None) };
+    Ok(Some(Tip {
+        sha: sha.to_string(),
+        time: time.parse().unwrap_or(0),
+        subject: f.next().unwrap_or_default().to_string(),
+    }))
+}
+
 pub fn rev_list(repo: &Path, rev: &str, since: &str) -> Result<Vec<String>> {
     let mut c = git(repo);
     c.args(["rev-list", &format!("--since={since}"), rev, "--"]);

@@ -233,6 +233,19 @@ details.variant summary { cursor: pointer; font-size: 13px; }
 .item .rm:hover { color: var(--err); }
 .item .ok { color: var(--ok); } .item .bad { color: var(--err); }
 .matched { font: 11px var(--mono); color: var(--dim); padding: 2px 0 6px 12px; white-space: pre-wrap; }
+#shot { background: var(--panel); border-radius: var(--r-box); padding: 12px; }
+#shot .picture { width: 100%; padding: 20px 12px; color: var(--dim); background: var(--row); border: 1px dashed var(--ring); white-space: normal; }
+#shot .picture.over { color: var(--text); border-color: var(--ok); }
+#shot > .row { margin: 12px 0 0; }
+#shot-remote-row { display: block; font-size: 13px; color: var(--dim); margin-bottom: 8px; }
+#shot-remote-row[hidden] { display: none; }
+.dep { display: flex; gap: 10px; align-items: flex-start; padding: 8px; font-size: 13px; border-radius: var(--r-ctl); }
+.dep:nth-child(odd) { background: var(--row); }
+.dep input[type=checkbox] { margin: 8px 0 0; }
+.dep input[type=text] { width: 9em; flex: none; padding: 4px 8px; }
+.dep .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dep .what div { color: var(--dim); font-size: 12px; }
+.dep .what .warn { color: var(--part); }
 #set-refs { max-height: 340px; overflow: auto; border-radius: var(--r-box); background: var(--panel); padding: 4px; }
 #set-refs .ago { color: var(--dim); font-size: 12px; white-space: nowrap; }
 #set-refs .via { color: var(--dim); font: 11px var(--mono); max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

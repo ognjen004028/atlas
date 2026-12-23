@@ -277,6 +277,25 @@ async fn settings_save_puts_the_config_in_force() {
     assert_eq!(send(&app, "POST", "/api/settings/relation", &rel.to_string()).await.json()["verdict"], "same");
 }
 
+#[tokio::test]
+async fn releases_of_a_screenshot_are_matched_to_commits() {
+    let (f, _s, app) = app("web-deployed");
+    let body = json!({ "path": f.repo.to_string_lossy(), "remote": null, "releases": [
+        { "branch": "main", "created": "2090-01-01T00:00:00", "commit": "" },
+        { "branch": "nope", "created": "2090-01-01T00:00:00", "commit": "" },
+    ] });
+    let r = send(&app, "POST", "/api/environments/match", &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["found"][0]["subject"], "chore: wire token refresh");
+    assert!(r.json()["found"][1]["error"].as_str().unwrap().contains("nope is not in git"));
+
+    // Only pictures go to Claude.
+    let body = json!({ "media_type": "text/html", "data": "" });
+    let r = send(&app, "POST", "/api/environments/read", &body.to_string()).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert!(r.json()["error"].as_str().unwrap().contains("not a PNG"));
+}
+
 #[test]
 fn the_job_log_keeps_steps_and_outcomes_and_is_capped() {
     let mut job = Job::default();

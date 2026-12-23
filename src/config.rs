@@ -72,6 +72,8 @@ pub struct RawEnv {
     pub name: String,
     #[serde(rename = "ref")]
     pub git_ref: String,
+    /// What the ref stands for, shown instead of it: a sha says little.
+    pub note: Option<String>,
 }
 
 #[derive(Clone)]
@@ -123,6 +125,7 @@ pub struct RepoConfig {
 pub struct Env {
     pub name: String,
     pub git_ref: String,
+    pub note: Option<String>,
 }
 
 impl RepoConfig {
@@ -301,7 +304,11 @@ fn build(raw: RawConfig) -> Result<Config> {
             variant_only_paths,
             variant_only_subjects,
             variant_label: r.variant_label.filter(|s| !s.is_empty()).unwrap_or_else(|| "variant only".into()),
-            environments: r.environments.into_iter().map(|e| Env { name: e.name, git_ref: e.git_ref }).collect(),
+            environments: r
+                .environments
+                .into_iter()
+                .map(|e| Env { name: e.name, git_ref: e.git_ref, note: e.note })
+                .collect(),
             work_item_api: r.work_item_api.filter(|s| !s.is_empty()).map(|s| s.trim_end_matches('/').to_string()),
             work_item_token_env: r
                 .work_item_token_env
