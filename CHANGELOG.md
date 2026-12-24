@@ -2,6 +2,20 @@
 
 Every atlas release and its changes, latest at the top. The README's "Releasing" section explains how a release is made.
 
+## [0.9.0] - 2026-12-24
+
+### Added
+- *Import from screenshot* in *Settings*, under Environments: paste a picture of a releases dashboard and Claude reads
+  which release is on each stage, for when the tracker's API is out of reach. You check the list before anything
+  changes, and name the stages whose label is cut off; Atlas remembers those names.
+- Imported environments are pinned to the commit their release was made from, not to the branch, so work merged after a
+  deployment does not show as live. `≈` marks a commit estimated from the release's time.
+- Environments can have a `note` in `atlas.toml`, shown in *Settings* and *Compare* instead of the ref. Imports fill it
+  with the branch, the release and the date.
+
+### Changed
+- *Import titles* is now called *Import titles from CSV*.
+
 ## [0.8.0] - 2026-12-22
 
 ### Added
